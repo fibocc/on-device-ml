@@ -1,9 +1,14 @@
 {
-  "url": "http://tl.cyg.changyou.com/goods/public?world_id=0&order_by=remaintime-desc&have_chosen=&page_num=1",
-  "interval": 60,
+  "url": "https://tl.cyg.changyou.com/goods/public?world_id=0&order_by=remaintime-desc&have_chosen=&page_num=1",
+  "interval": 0,
+  "interval_jitter_ratio": 0,
+  "detail_delay_min_sec": 0,
+  "detail_delay_max_sec": 0,
   "max_pages": 1,
   "detail_threads": 1,
   "dingtalk_url": "https://oapi.dingtalk.com/robot/send?access_token=ccc1edd7bf90fcee71ed05ce4e3cef84b27efa6eacbad532537220da32722770",
   "verbose": false,
-  "test_serial_num": "202603231611265103"
+  "test_serial_num": "202603231611265103",
+  "use_browser": true,
+  "browser_headless": false
 }

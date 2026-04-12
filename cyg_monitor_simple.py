@@ -14,12 +14,18 @@ import httpx
 
 import hashlib
 import os
+
+# 浏览器内核装到项目目录（首次在项目根执行: playwright install chromium）
+_PROJECT_ROOT = Path(__file__).resolve().parent
+os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_PROJECT_ROOT / ".playwright-browsers")
+
 import ddddocr
 import execjs
 from PIL import Image
 import base64
 from urllib.parse import urlparse, urlunparse
 import random
+from typing import Any
 
 _PROXY_ROTATE_INDEX = 0
 
@@ -199,8 +205,8 @@ class TDC:
 
         return [json_data['errorCode'], json_data['ticket'], json_data['randstr']]
 
-BASE_URL = "http://tl.cyg.changyou.com"
-DEFAULT_LIST_URL = "http://tl.cyg.changyou.com/goods/public"
+BASE_URL = "https://tl.cyg.changyou.com"
+DEFAULT_LIST_URL = "https://tl.cyg.changyou.com/goods/public"
 DEFAULT_DINGTALK = (
     "https://oapi.dingtalk.com/robot/send?access_token="
     "ccc1edd7bf90fcee71ed05ce4e3cef84b27efa6eacbad532537220da32722770"
@@ -211,7 +217,8 @@ DEFAULT_CONFIG_FILE = Path(__file__).with_name("cyg_cli_config.json")
 # 合规代理与降频仍取决于站点策略；以下仅降低单 IP 与固定节拍风险
 DEFAULT_CONFIG = {
     "url": DEFAULT_LIST_URL,
-    "interval": 30,
+    # 轮与轮之间休眠秒数；0 表示不睡连续刷（易触发风控，按需自调）
+    "interval": 0,
     "max_pages": 3,
     "detail_threads": 3,
     "dingtalk_url": DEFAULT_DINGTALK,
@@ -221,15 +228,20 @@ DEFAULT_CONFIG = {
     "proxy": "",
     # 多代理列表，监控时每轮轮换（与 proxy 互斥，优先 proxy）
     "proxies": [],
-    # 轮询间隔抖动，如 0.1 表示在 interval 上 ±10%（默认略抖动以降低固定节拍特征）
-    "interval_jitter_ratio": 0.08,
+    # 轮询间隔抖动，如 0.1 表示在 interval 上 ±10%；0 为关闭
+    "interval_jitter_ratio": 0.0,
     # 列表翻页之间的休眠（秒）
     "page_delay_sec": 0.0,
-    # 详情页请求之间的随机间隔（秒）；封 IP 风险高时可酌情调大
-    "detail_delay_min_sec": 4.0,
-    "detail_delay_max_sec": 6.0,
+    # 详情页请求之间的间隔（秒）；0 表示不延迟
+    "detail_delay_min_sec": 0.0,
+    "detail_delay_max_sec": 0.0,
     # 遇 403/429 时将代理轮换索引 +1，仅对 proxies 多地址生效，下轮监控使用下一出口
     "rotate_proxy_on_rate_limit": False,
+    # True 时用 Playwright 真实浏览器拉列表/详情（需 pip install playwright && playwright install chromium）
+    "use_browser": False,
+    "browser_headless": True,
+    # 单页 goto 超时（毫秒）
+    "browser_timeout_ms": 90000,
 }
 
 MENPAI_MAP = {
@@ -358,6 +370,110 @@ def _make_client_from_cfg(cfg: dict) -> httpx.Client:
         headers=_browser_headers(),
         proxy=_resolve_proxy(cfg, rotate=False),
     )
+
+
+def _playwright_context_options(
+    cfg: dict,
+    ua: str,
+    proxy_override: str | None = None,
+) -> dict[str, Any]:
+    """proxy_override 传入本轮与 httpx 相同的出口；未传则按配置解析（测试命令等）。"""
+    kw: dict[str, Any] = {
+        "user_agent": ua,
+        "viewport": {"width": 1280, "height": 720},
+        "locale": "zh-CN",
+    }
+    proxy = (
+        proxy_override
+        if proxy_override is not None
+        else _resolve_proxy(cfg, rotate=False)
+    )
+    if proxy:
+        srv = (
+            proxy
+            if proxy.startswith(("http://", "https://", "socks5://"))
+            else f"http://{proxy}"
+        )
+        kw["proxy"] = {"server": srv}
+    return kw
+
+
+def _chromium_launch_kwargs(cfg: dict) -> dict[str, Any]:
+    """降低无头被识别概率；可在配置 browser_launch_args 追加字符串。"""
+    out: dict[str, Any] = {"headless": bool(cfg.get("browser_headless", True))}
+    args = ["--disable-blink-features=AutomationControlled"]
+    extra = cfg.get("browser_launch_args")
+    if isinstance(extra, list):
+        args.extend(str(x) for x in extra if x)
+    out["args"] = args
+    return out
+
+
+def _playwright_fetch_html(page: Any, url: str, cfg: dict) -> str:
+    timeout = int(cfg.get("browser_timeout_ms") or 90000)
+    last_err: BaseException | None = None
+    for attempt in range(3):
+        try:
+            # 先 domcontentloaded，再等具体节点；仅用 load 时列表 JS 常未执行完会得到 0 条
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            if "char_detail" in url:
+                try:
+                    page.wait_for_function(
+                        "() => document.documentElement.innerHTML.includes('charObj')",
+                        timeout=min(25000, timeout),
+                    )
+                except Exception:
+                    page.wait_for_timeout(3000)
+            elif "goods/public" in url:
+                try:
+                    page.wait_for_selector(
+                        "li.role-item",
+                        timeout=min(60000, timeout),
+                        state="attached",
+                    )
+                except Exception:
+                    try:
+                        page.wait_for_function(
+                            "() => document.documentElement.innerHTML.includes('role-item')",
+                            timeout=20000,
+                        )
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(5000)
+                # 再等网络安静一些，避免价格/区服未刷完
+                try:
+                    page.wait_for_load_state("networkidle", timeout=15000)
+                except Exception:
+                    page.wait_for_timeout(2000)
+            else:
+                page.wait_for_timeout(2000)
+            html = page.content()
+            if "goods/public" in url and "role-item" not in html:
+                log(
+                    "提示: 列表页未出现 role-item（可能被拦无头/需登录）。"
+                    "可试 browser_headless=false 或改用 httpx+代理。"
+                )
+            return html
+        except BaseException as exc:
+            last_err = exc
+            log(f"浏览器打开页面失败 ({attempt + 1}/3): {exc}")
+            time.sleep(2.0 + attempt * 2.0)
+    raise RuntimeError(f"浏览器加载失败: {url}: {last_err!r}")
+
+
+def _fetch_html_unified(
+    cfg: dict,
+    client: httpx.Client,
+    pw_page: Any,
+    url: str,
+) -> str:
+    """列表/详情 HTML：use_browser 时用 Playwright，否则 httpx + 滑块重试。"""
+    if cfg.get("use_browser") and pw_page is not None:
+        return _playwright_fetch_html(pw_page, url, cfg)
+    if cfg.get("use_browser") and pw_page is None:
+        log("警告: use_browser=true 但未注入浏览器页面对象，改用 httpx")
+    resp = fetch_with_retry(client, url, cfg=cfg)
+    return resp.text
 
 
 class ListItem:
@@ -951,54 +1067,157 @@ def run(cfg: dict):
     detail_threads = cfg.get("detail_threads", 3)
     dingtalk_url = cfg["dingtalk_url"]
     verbose = cfg["verbose"]
-    jitter = float(cfg.get("interval_jitter_ratio") or 0.0)
-    page_delay_sec = float(cfg.get("page_delay_sec") or 0.0)
-    dmin = float(cfg.get("detail_delay_min_sec") or 4.0)
-    dmax = float(cfg.get("detail_delay_max_sec") or 6.0)
+    jitter = float(cfg.get("interval_jitter_ratio", 0.0))
+    page_delay_sec = float(cfg.get("page_delay_sec", 0.0))
+    dmin = float(cfg.get("detail_delay_min_sec", 0.0))
+    dmax = float(cfg.get("detail_delay_max_sec", 0.0))
     if dmax < dmin:
         dmin, dmax = dmax, dmin
     rotate_on_rl = bool(cfg.get("rotate_proxy_on_rate_limit"))
+    use_browser = bool(cfg.get("use_browser"))
     notified = load_notified()
     log(f"已加载 {len(notified)} 条历史推送记录")
 
-    jitter_note = f" 抖动±{int(jitter * 100)}%" if jitter > 0 else ""
+    sync_playwright = None
+    if use_browser:
+        try:
+            from playwright.sync_api import sync_playwright as _spw  # noqa: PLC0415
+
+            sync_playwright = _spw
+        except ImportError:
+            log("浏览器模式需要: pip install playwright && playwright install chromium")
+            return
+
+    jitter_note = f" 抖动±{int(jitter * 100)}%" if jitter > 0 else " 无抖动"
+    interval_note = "连续刷新(间隔0)" if interval <= 0 else f"间隔{interval}秒"
+    mode_note = "浏览器(Playwright)常驻" if use_browser else "httpx"
     log(
-        f"监控启动 间隔{interval}秒{jitter_note}"
+        f"监控启动 {interval_note}{jitter_note}"
         f" 页数{max_pages} 详情线程{detail_threads}"
         f" 翻页间隔{page_delay_sec}s"
         f" 详情间隔{dmin}~{dmax}s"
         f" 限流换代理槽位{'开' if rotate_on_rl else '关'}"
+        f" 抓取{mode_note}"
         f" 详细日志{'开' if verbose else '关'}"
     )
     log(f"URL: {url}")
 
-    while True:
-        proxy = _resolve_proxy(cfg, rotate=True)
-        log(f"本轮代理: {_proxy_log_label(proxy)}")
-        headers = _browser_headers()
-        with _make_client(headers=headers, proxy=proxy) as client:
-            try:
-                _cycle(
-                    client,
-                    url,
-                    max_pages,
-                    detail_threads,
-                    dingtalk_url,
-                    verbose,
-                    notified,
-                    cfg,
-                    page_delay_sec=page_delay_sec,
-                )
-            except Exception as exc:
-                log(f"[错误] {exc}")
-            client.cookies.clear()
-        if jitter > 0:
-            low = interval * (1.0 - jitter)
-            high = interval * (1.0 + jitter)
-            sleep_sec = random.uniform(low, high)
-        else:
-            sleep_sec = interval
-        time.sleep(sleep_sec)
+    if use_browser:
+        assert sync_playwright is not None
+        _run_monitor_browser(
+            cfg,
+            sync_playwright,
+            url,
+            interval,
+            jitter,
+            max_pages,
+            detail_threads,
+            dingtalk_url,
+            verbose,
+            notified,
+            page_delay_sec,
+        )
+    else:
+        while True:
+            proxy = _resolve_proxy(cfg, rotate=True)
+            log(f"本轮代理: {_proxy_log_label(proxy)}")
+            headers = _browser_headers()
+            with _make_client(headers=headers, proxy=proxy) as client:
+                try:
+                    _cycle(
+                        client,
+                        url,
+                        max_pages,
+                        detail_threads,
+                        dingtalk_url,
+                        verbose,
+                        notified,
+                        cfg,
+                        page_delay_sec=page_delay_sec,
+                    )
+                except Exception as exc:
+                    log(f"[错误] {exc}")
+                client.cookies.clear()
+            if interval > 0:
+                if jitter > 0:
+                    low = interval * (1.0 - jitter)
+                    high = interval * (1.0 + jitter)
+                    sleep_sec = random.uniform(low, high)
+                else:
+                    sleep_sec = interval
+                time.sleep(sleep_sec)
+
+
+def _run_monitor_browser(
+    cfg: dict,
+    sync_playwright: Any,
+    url: str,
+    interval: float,
+    jitter: float,
+    max_pages: int,
+    detail_threads: int,
+    dingtalk_url: str,
+    verbose: bool,
+    notified: set[str],
+    page_delay_sec: float,
+) -> None:
+    """Chromium 只启动一次；代理变化时仅重建 Context/Page。"""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(**_chromium_launch_kwargs(cfg))
+        last_proxy_tag: str | None = None
+        context: Any = None
+        pw_page: Any = None
+        try:
+            while True:
+                proxy = _resolve_proxy(cfg, rotate=True)
+                log(f"本轮代理: {_proxy_log_label(proxy)}")
+                headers = _browser_headers()
+                tag = proxy or ""
+                if context is None or tag != last_proxy_tag:
+                    if pw_page is not None:
+                        pw_page.close()
+                    if context is not None:
+                        context.close()
+                    ctx_kw = _playwright_context_options(
+                        cfg, headers["User-Agent"], proxy_override=proxy,
+                    )
+                    context = browser.new_context(**ctx_kw)
+                    pw_page = context.new_page()
+                    last_proxy_tag = tag
+                    log("浏览器 Context 已就绪（代理变化时已重建）")
+
+                with _make_client(headers=headers, proxy=proxy) as client:
+                    try:
+                        _cycle(
+                            client,
+                            url,
+                            max_pages,
+                            detail_threads,
+                            dingtalk_url,
+                            verbose,
+                            notified,
+                            cfg,
+                            page_delay_sec=page_delay_sec,
+                            pw_page=pw_page,
+                        )
+                    except Exception as exc:
+                        log(f"[错误] {exc}")
+                    client.cookies.clear()
+
+                if interval > 0:
+                    if jitter > 0:
+                        low = interval * (1.0 - jitter)
+                        high = interval * (1.0 + jitter)
+                        sleep_sec = random.uniform(low, high)
+                    else:
+                        sleep_sec = interval
+                    time.sleep(sleep_sec)
+        finally:
+            if pw_page is not None:
+                pw_page.close()
+            if context is not None:
+                context.close()
+            browser.close()
 
 def _cycle(
     client: httpx.Client,
@@ -1010,6 +1229,7 @@ def _cycle(
     notified: set[str],
     cfg: dict,
     page_delay_sec: float = 0.0,
+    pw_page: Any | None = None,
 ):
     # ── 获取多页列表 ──────────────────────────────────────────────
     all_items: list[ListItem] = []
@@ -1021,8 +1241,8 @@ def _cycle(
         else:
             page_url = f"{url}?page_num={page}"
         try:
-            resp = fetch_with_retry(client, page_url, cfg=cfg)
-            items = parse_listing_page(resp.text)
+            html = _fetch_html_unified(cfg, client, pw_page, page_url)
+            items = parse_listing_page(html)
             all_items.extend(items)
             if not items:
                 break
@@ -1053,19 +1273,22 @@ def _cycle(
     for item in to_check:
         lt = item.list_time.strftime("%H:%M:%S") if item.list_time else "?"
         try:
-            resp = fetch_with_retry(client, item.detail_url, cfg=cfg)
-            det = parse_detail_page(resp.text)
+            html = _fetch_html_unified(cfg, client, pw_page, item.detail_url)
+            det = parse_detail_page(html)
             menpai = det.menpai if det else "?"
             log(f"  详情: {item.name} ￥{item.price} 装备{item.equip_score} 上架{lt} → {menpai}")
             details[item.serial_num] = det
         except Exception as exc:
             log(f"  详情失败: {item.name} ￥{item.price} 上架{lt} → {exc}")
             details[item.serial_num] = None
-        d_lo = float(cfg.get("detail_delay_min_sec") or 4.0)
-        d_hi = float(cfg.get("detail_delay_max_sec") or 6.0)
+        d_lo = float(cfg.get("detail_delay_min_sec", 0.0))
+        d_hi = float(cfg.get("detail_delay_max_sec", 0.0))
         if d_hi < d_lo:
             d_lo, d_hi = d_hi, d_lo
-        time.sleep(random.uniform(d_lo, d_hi))
+        if d_hi > 0:
+            time.sleep(random.uniform(d_lo, d_hi))
+        elif d_lo > 0:
+            time.sleep(d_lo)
 
     # ── 逐个检查条件 + 推送 ───────────────────────────────────────
     notify_count = 0
@@ -1210,16 +1433,44 @@ def test_detail(cfg: dict):
     detail_url = f"{BASE_URL}/goods/char_detail?serial_num={sn}"
     log(f"测试获取详情: {detail_url}")
 
-    with _make_client_from_cfg(cfg) as client:
+    def _run_once(client: httpx.Client, pw_page: Any | None) -> None:
+        html = _fetch_html_unified(cfg, client, pw_page, detail_url)
+        detail = parse_detail_page(html)
+        if not detail:
+            log("解析失败: 未找到 charObj")
+            return
+        print(build_detail_text(sn, detail), flush=True)
+
+    if cfg.get("use_browser"):
         try:
-            resp = fetch_with_retry(client, detail_url, cfg=cfg)
-            detail = parse_detail_page(resp.text)
-            if not detail:
-                log("解析失败: 未找到 charObj")
-                return
-            print(build_detail_text(sn, detail), flush=True)
-        except Exception as exc:
-            log(f"获取失败: {exc}")
+            from playwright.sync_api import sync_playwright  # noqa: PLC0415
+        except ImportError:
+            log("浏览器模式需要: pip install playwright && playwright install chromium")
+            return
+        h = _browser_headers()
+        with sync_playwright() as p:
+            browser = p.chromium.launch(**_chromium_launch_kwargs(cfg))
+            try:
+                ctx_kw = _playwright_context_options(cfg, h["User-Agent"])
+                context = browser.new_context(**ctx_kw)
+                page = context.new_page()
+                try:
+                    with _make_client_from_cfg(cfg) as client:
+                        try:
+                            _run_once(client, page)
+                        except Exception as exc:
+                            log(f"获取失败: {exc}")
+                finally:
+                    page.close()
+                    context.close()
+            finally:
+                browser.close()
+    else:
+        with _make_client_from_cfg(cfg) as client:
+            try:
+                _run_once(client, None)
+            except Exception as exc:
+                log(f"获取失败: {exc}")
 
 
 def test_dingtalk(cfg: dict):
@@ -1236,38 +1487,66 @@ def test_dingtalk(cfg: dict):
     detail_url = f"{BASE_URL}/goods/char_detail?serial_num={sn}"
     log(f"测试钉钉推送: 获取详情 {sn} ...")
 
-    with _make_client_from_cfg(cfg) as client:
+    def _push(client: httpx.Client, pw_page: Any | None) -> None:
+        html = _fetch_html_unified(cfg, client, pw_page, detail_url)
+        detail = parse_detail_page(html)
+        if not detail:
+            log("解析失败: 未找到 charObj")
+            return
+
+        print(build_detail_text(sn, detail), flush=True)
+
+        item = ListItem()
+        item.serial_num = sn
+        item.detail_url = detail_url
+        item.name = f"{detail.menpai} Lv{detail.level}"
+        item.price = detail.price
+        item.equip_score = detail.equip_score
+        item.list_time = parse_list_time(sn)
+
+        matched, _ = check_conditions(item, detail)
+        if not matched:
+            matched = ["测试推送"]
+
+        dd_title = f"测试: {detail.menpai} ￥{detail.price}"
+        dd_body = build_dd_message(item, detail, matched)
+        log("发送钉钉消息...")
+        ok, msg = send_dingtalk(client, dd_url, dd_title, dd_body)
+        if ok:
+            log("钉钉推送成功!")
+        else:
+            log(f"钉钉推送失败: {msg}")
+
+    if cfg.get("use_browser"):
         try:
-            resp = fetch_with_retry(client, detail_url, cfg=cfg)
-            detail = parse_detail_page(resp.text)
-            if not detail:
-                log("解析失败: 未找到 charObj")
-                return
-
-            print(build_detail_text(sn, detail), flush=True)
-
-            item = ListItem()
-            item.serial_num = sn
-            item.detail_url = detail_url
-            item.name = f"{detail.menpai} Lv{detail.level}"
-            item.price = detail.price
-            item.equip_score = detail.equip_score
-            item.list_time = parse_list_time(sn)
-
-            matched, _ = check_conditions(item, detail)
-            if not matched:
-                matched = ["测试推送"]
-
-            dd_title = f"测试: {detail.menpai} ￥{detail.price}"
-            dd_body = build_dd_message(item, detail, matched)
-            log("发送钉钉消息...")
-            ok, msg = send_dingtalk(client, dd_url, dd_title, dd_body)
-            if ok:
-                log("钉钉推送成功!")
-            else:
-                log(f"钉钉推送失败: {msg}")
-        except Exception as exc:
-            log(f"失败: {exc}")
+            from playwright.sync_api import sync_playwright  # noqa: PLC0415
+        except ImportError:
+            log("浏览器模式需要: pip install playwright && playwright install chromium")
+            return
+        h = _browser_headers()
+        with sync_playwright() as p:
+            browser = p.chromium.launch(**_chromium_launch_kwargs(cfg))
+            try:
+                ctx_kw = _playwright_context_options(cfg, h["User-Agent"])
+                context = browser.new_context(**ctx_kw)
+                page = context.new_page()
+                try:
+                    with _make_client_from_cfg(cfg) as client:
+                        try:
+                            _push(client, page)
+                        except Exception as exc:
+                            log(f"失败: {exc}")
+                finally:
+                    page.close()
+                    context.close()
+            finally:
+                browser.close()
+    else:
+        with _make_client_from_cfg(cfg) as client:
+            try:
+                _push(client, None)
+            except Exception as exc:
+                log(f"失败: {exc}")
 
 
 def main():
@@ -1292,6 +1571,9 @@ def main():
             "  python cyg_monitor_simple.py test_detail      # 测试获取详情\n"
             "  python cyg_monitor_simple.py test_dingtalk    # 测试钉钉推送\n"
             "  python cyg_monitor_simple.py help             # 显示帮助\n"
+            "\n"
+            "配置 cyg_cli_config.json 中 use_browser=true 时用 Playwright 拉取页面\n"
+            "（需: pip install playwright && playwright install chromium）\n"
         )
         return
 
