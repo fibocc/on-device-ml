@@ -1,0 +1,1118 @@
+import sys
+import re
+import json
+import time
+from datetime import datetime, timedelta
+# Windows 终端 UTF-8 输出
+if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+from pathlib import Path
+
+import httpx
+
+import hashlib
+import os
+import ddddocr
+import execjs
+import requests
+from PIL import Image
+import base64
+from urllib.parse import urlparse, urlunparse
+import time
+import random
+
+TDC_PATH = "/Users/tututu/Downloads/file/simple2/tdc.js"
+
+class TDC:
+    def __init__(self, client: httpx.Client, ua, ref):
+        self.aid = "2017163193"
+        self.base_url = "https://t.captcha.qq.com"
+        self.client = client
+        self.ua = ua
+        self.ref = ref
+
+    @staticmethod
+    def md5(text):
+        return hashlib.md5(text.encode('utf-8')).hexdigest()
+
+    @staticmethod
+    def download_img(img_path, img_url):
+        os.makedirs(os.path.dirname(img_path), exist_ok=True)
+        with open(img_path, 'wb') as f:
+            response = requests.get(img_url, stream=True)
+            f.write(response.content)
+
+    def get_pa_calc(self, prefix, md5_str):
+        u = 0
+        start_time = int(time.time() * 1000)
+
+        while True:
+            es = self.md5(prefix + str(u))
+            if es == md5_str:
+                pa = prefix + str(u)
+                break
+            else:
+                u += 1
+
+        end_time = int(time.time() * 1000)
+
+        return pa, end_time - start_time
+
+    @staticmethod
+    def parse_url(url):
+        parsed = urlparse(url)
+
+        base_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, '', '', ''))
+
+        return base_url
+
+    def verify(self):
+        url = f"{self.base_url}/cap_union_prehandle"
+        params = {
+            "aid": self.aid,
+            "protocol": "https",
+            "accver": "1",
+            "showtype": "popup",
+            "ua": base64.b64encode(self.ua.encode("utf-8")).decode("utf-8"),
+            "noheader": "1",
+            "fb": "1",
+            "aged": "0",
+            "enableAged": "0",
+            "enableDarkMode": "0",
+            "grayscale": "1",
+            "dyeid": "0",
+            "clientype": "2",
+            "cap_cd": "",
+            "uid": "",
+            "lang": "zh",
+            "entry_url": self.parse_url(self.ref),
+            "elder_captcha": "0",
+            "js": "/tcaptcha-frame.d0752eae.js",
+            "login_appid": "",
+            "wb": "1",
+            "version": "1.1.0",
+            "subsid": "1",
+            "callback": "_aq_956462",
+            "sess": ""
+        }
+        response = self.client.get(url, headers={
+            "Accept": "*/*",
+            "Accept-Language": "zh,en;q=0.9",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "Pragma": "no-cache",
+            "Referer": "http://tl.cyg.changyou.com/",
+            "Sec-Fetch-Dest": "script",
+            "Sec-Fetch-Mode": "no-cors",
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Storage-Access": "active",
+            "User-Agent": self.ua
+        }, params=params)
+        rt = response.text
+        rt = rt.replace("_aq_956462(", "")[:-1]
+        json_data = json.loads(rt)
+        bg_img = json_data['data']['dyn_show_info']['bg_elem_cfg']['img_url']
+        slice_img = json_data['data']['dyn_show_info']['sprite_url']
+        sess = json_data['sess']
+        tdc_path = json_data['data']['comm_captcha_cfg']['tdc_path']
+        prefix = json_data['data']['comm_captcha_cfg']['pow_cfg']['prefix']
+        ms = json_data['data']['comm_captcha_cfg']['pow_cfg']['md5']
+        pa, calc_time = self.get_pa_calc(prefix, ms)
+        resp = requests.get(f'{self.base_url}{tdc_path}')
+
+        with open(TDC_PATH, "r") as f:
+            js_code = f.read()
+            js_code = js_code.replace("#{tdc_code}", resp.text)
+            js_code = js_code.replace("#{ref}", self.ref)
+            js_code = js_code.replace("#{ua}", self.ua)
+
+        ctx = execjs.compile(js_code)
+
+        sign_info = ctx.call("getInfo")
+
+        height = json_data['data']['dyn_show_info']['fg_elem_list'][1]['init_pos'][1]
+        bg_path = os.path.join('img', 'bg.png')
+        slice_path = os.path.join('img', 'slice.png')
+        self.download_img(bg_path, f'{self.base_url}{bg_img}')
+        self.download_img(slice_path, f'{self.base_url}{slice_img}')
+
+        with Image.open(slice_path) as img:
+            cropped_img = img.crop((139, 493, 260, 605))
+            rgb_img = cropped_img.convert('RGB')
+            rgb_img.save(slice_path)
+
+        det = ddddocr.DdddOcr(det=False, ocr=False, show_ad=False)
+
+        target_bytes = open(slice_path, 'rb').read()
+
+        background_bytes = open(bg_path, 'rb').read()
+
+        res = det.slide_match(target_bytes, background_bytes, simple_target=True)
+
+        dis = res['target'][0]
+
+        data = {
+            "collect": sign_info['collect'],
+            "tlg": len(sign_info['collect']),
+            "eks": sign_info['eks'],
+            "sess": sess,
+            "ans": "[{\"elem_id\":1,\"type\":\"DynAnswerType_POS\",\"data\":\"" + str(dis) + "," + str(height) + "\"}]",
+            "pow_answer": pa,
+            "pow_calc_time": calc_time
+        }
+
+        response = self.client.post(f"{self.base_url}/cap_union_new_verify", headers={
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Accept-Language": "zh,en;q=0.9",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Origin": "https://captcha.gtimg.com",
+            "Pragma": "no-cache",
+            "Referer": "https://captcha.gtimg.com/",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "cross-site",
+            "User-Agent": self.ua
+        }, data=data)
+
+        json_data = response.json()
+
+        return [json_data['errorCode'], json_data['ticket'], json_data['randstr']]
+
+BASE_URL = "http://tl.cyg.changyou.com"
+DEFAULT_LIST_URL = "http://tl.cyg.changyou.com/goods/public"
+DEFAULT_DINGTALK = (
+    "https://oapi.dingtalk.com/robot/send?access_token="
+    "ccc1edd7bf90fcee71ed05ce4e3cef84b27efa6eacbad532537220da32722770"
+)
+
+DEFAULT_CONFIG_FILE = Path(__file__).with_name("cyg_cli_config.json")
+
+DEFAULT_CONFIG = {
+    "url": DEFAULT_LIST_URL,
+    "interval": 30,
+    "max_pages": 3,
+    "detail_threads": 3,
+    "dingtalk_url": DEFAULT_DINGTALK,
+    "verbose": False,
+    "test_serial_num": "202603231611265103",
+}
+
+MENPAI_MAP = {
+    0: "少林", 1: "明教", 2: "丐帮", 3: "武当", 4: "峨嵋",
+    5: "星宿", 6: "天龙", 7: "天山", 8: "逍遥", 10: "慕容",
+    11: "唐门", 12: "鬼谷", 13: "桃花岛", 14: "绝情谷", 15: "恶人谷",
+}
+
+NOTIFIED_FILE = Path(__file__).with_name("cyg_notified.json")
+
+
+def _random_ua() -> str:
+    import random
+    major = random.randint(120, 136)
+    build = random.randint(1000, 9999)
+    return (
+        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        f"AppleWebKit/537.36 (KHTML, like Gecko) "
+        f"Chrome/{major}.0.{build}.0 Safari/537.36"
+    )
+
+
+def load_notified() -> set[str]:
+    try:
+        with open(NOTIFIED_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return set(data) if isinstance(data, list) else set()
+    except Exception:
+        return set()
+
+
+def save_notified(notified: set[str]):
+    # 只保留最近500条, 防止文件无限增长
+    items = sorted(notified)[-500:]
+    try:
+        with open(NOTIFIED_FILE, "w", encoding="utf-8") as f:
+            json.dump(items, f)
+    except Exception:
+        pass
+
+
+def load_config(path: Path) -> dict:
+    if path.exists():
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        for k, v in DEFAULT_CONFIG.items():
+            cfg.setdefault(k, v)
+        return cfg
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=2)
+    log(f"已生成默认配置: {path}")
+    return dict(DEFAULT_CONFIG)
+
+
+class ListItem:
+    __slots__ = (
+        "serial_num", "name", "price", "equip_score",
+        "xiulian_score", "jinjie_score", "list_time",
+        "detail_url", "remaining_seconds", "word_id",
+    )
+    def __init__(self):
+        self.serial_num: str = ""
+        self.name: str = ""
+        self.price: int = 0
+        self.equip_score: int = 0
+        self.xiulian_score: int = 0
+        self.jinjie_score: int = 0
+        self.list_time: datetime | None = None
+        self.detail_url: str = ""
+        self.remaining_seconds: int = 0
+        self.word_id: int = 0
+
+
+class DetailInfo:
+    __slots__ = (
+        "equip_score", "yuan_bao", "bind_yuan_bao", "piao",
+        "qian_level", "kun_level", "gem_score",
+        "max_pet_fusion", "max_pet_fusion_name", "server_info", "price",
+        "level", "menpai", "xiulian_score", "jinjie_score",
+        "xinfa_score", "permanent_mounts",
+    )
+    def __init__(self):
+        self.equip_score: int = 0
+        self.yuan_bao: int = 0
+        self.bind_yuan_bao: int = 0
+        self.piao: int = 0
+        self.qian_level: int = 0
+        self.kun_level: int = 0
+        self.gem_score: int = 0
+        self.max_pet_fusion: int = 0
+        self.max_pet_fusion_name: str = ""
+        self.server_info: str = ""
+        self.price: int = 0
+        self.level: int = 0
+        self.menpai: str = ""
+        self.xiulian_score: int = 0
+        self.jinjie_score: int = 0
+        self.xinfa_score: int = 0
+        self.permanent_mounts: list[str] = []
+
+
+_ITEM_RE = re.compile(r'<li\s+class="role-item[^"]*">(.*?)</li>', re.DOTALL)
+_SERIAL_RE = re.compile(r'serial_num=(\d+)')
+_NAME_RE = re.compile(r'<span\s+class="name">([^<]+)</span>')
+_PRICE_RE = re.compile(r'<p\s+class="price">[￥¥]?([\d,]+)</p>')
+_EQUIP_RE = re.compile(r'装备评分：<b>(\d+)</b>')
+_XIULIAN_RE = re.compile(r'修炼评分：<b>(\d+)</b>')
+_JINJIE_RE = re.compile(r'进阶评分：<b>(\d+)</b>')
+_SECOND_RE = re.compile(r'data-second="(\d+)"')
+_WORDID_RE = re.compile(r'data-wordId="(\d+)"')
+_ICON_LIST_RE = re.compile(r'<div class="icon-list"[^>]*>(.*?)</div>', re.DOTALL)
+_ICON_FILLED_RE = re.compile(r'<span class="icon icon-\d+">')
+
+
+def parse_list_time(serial_num: str) -> datetime | None:
+    if len(serial_num) < 14:
+        return None
+    try:
+        return datetime.strptime(serial_num[:14], "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+
+
+def parse_listing_page(html: str) -> list[ListItem]:
+    items: list[ListItem] = []
+    for m in _ITEM_RE.finditer(html):
+        block = m.group(1)
+        item = ListItem()
+        sm = _SERIAL_RE.search(block)
+        if not sm:
+            continue
+        item.serial_num = sm.group(1)
+        item.detail_url = f"{BASE_URL}/goods/char_detail?serial_num={item.serial_num}"
+        nm = _NAME_RE.search(block)
+        item.name = nm.group(1).strip() if nm else "未知"
+        pm = _PRICE_RE.search(block)
+        item.price = int(pm.group(1).replace(",", "")) if pm else 0
+        em = _EQUIP_RE.search(block)
+        item.equip_score = int(em.group(1)) if em else 0
+        xm = _XIULIAN_RE.search(block)
+        item.xiulian_score = int(xm.group(1)) if xm else 0
+        jm = _JINJIE_RE.search(block)
+        item.jinjie_score = int(jm.group(1)) if jm else 0
+        sec = _SECOND_RE.search(block)
+        item.remaining_seconds = int(sec.group(1)) if sec else 0
+        wid = _WORDID_RE.search(block)
+        item.word_id = int(wid.group(1)) if wid else 0
+        item.list_time = parse_list_time(item.serial_num)
+        items.append(item)
+    return items
+
+
+def _parse_stove_levels(html: str) -> tuple[int, int]:
+    m = re.search(
+        r'<script type="text/tabs" id="tab_9">(.*?)</script>',
+        html, re.DOTALL,
+    )
+    if not m:
+        return 0, 0
+    tab9 = m.group(1)
+    sections = re.split(r'<div class="tab-cont-item stove">', tab9)
+    results: list[int] = []
+    for sec in sections[1:3]:
+        icon_lists = _ICON_LIST_RE.findall(sec)
+        full_levels = 0
+        for lv_idx, il_html in enumerate(icon_lists):
+            expected = lv_idx + 1
+            filled = len(_ICON_FILLED_RE.findall(il_html))
+            if filled >= expected:
+                full_levels += 1
+            else:
+                break
+        results.append(full_levels)
+    qian = results[0] if len(results) > 0 else 0
+    kun = results[1] if len(results) > 1 else 0
+    return qian, kun
+
+
+def parse_detail_page(html: str) -> DetailInfo | None:
+    info = DetailInfo()
+    idx = html.find("var charObj")
+    if idx < 0:
+        return None
+    start = html.find("{", idx)
+    if start < 0:
+        return None
+    depth = 0
+    end = -1
+    for i in range(start, min(start + 600_000, len(html))):
+        ch = html[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    if end < 0:
+        return None
+    try:
+        obj = json.loads(html[start:end])
+    except json.JSONDecodeError:
+        return None
+
+    info.equip_score = obj.get("equipScore", 0)
+    info.level = obj.get("level", 0)
+    info.menpai = MENPAI_MAP.get(obj.get("menpai", -1), str(obj.get("menpai", "")))
+    info.xiulian_score = obj.get("xiuLianScore", 0)
+    info.jinjie_score = obj.get("upgradeScore", 0)
+    info.xinfa_score = obj.get("xinFaScore", 0)
+
+    # 从 HTML 取元宝（JSON 字段不一定准）
+    # "所有元宝" = 不绑定元宝，"绑定元宝" = 绑定元宝
+    _yb_m = re.search(r'所有元宝：<span class="span">(\d+)</span>', html)
+    _byb_m = re.search(r'绑定元宝：<span class="span">(\d+)</span>', html)
+    info.yuan_bao = int(_yb_m.group(1)) if _yb_m else 0
+    info.bind_yuan_bao = int(_byb_m.group(1)) if _byb_m else 0
+
+    piao_total = 0
+    items_data = obj.get("items", {})
+    common_items = items_data.get("commonItem", {})
+    if isinstance(common_items, dict):
+        for _pos, ci in common_items.items():
+            if isinstance(ci, dict) and "元宝票" in ci.get("name", ""):
+                desc = ci.get("desc", "")
+                clean = re.sub(r"#[bBrRwWgGyY]|#[cC][0-9a-fA-F]{6}", "", desc)
+                fm = re.search(r"面额为(\d+)", clean)
+                face = int(fm.group(1)) if fm else 0
+                piao_total += face * ci.get("num", 0)
+    info.piao = piao_total
+
+    info.gem_score = obj.get("gemXiuLianScore", 0)
+
+    zs_m = re.search(
+        r'id="zhenshouBox"(.*?)(?=id="yushouBox"|id="yuandanBox"'
+        r'|id="huanlingBox"|</script>)',
+        html, re.DOTALL,
+    )
+    if zs_m:
+        zs_html = zs_m.group(1)
+        fusions = [
+            int(v) for v in
+            re.findall(r'融合度：<span class="span">(\d+)</span>', zs_html)
+        ]
+        # 从 HTML 提取珍兽名（"8级变异\n邪灵" → "8级变异 邪灵"）
+        pet_names = [
+            " ".join(s.split())
+            for s in re.findall(r'<span class="high-light">\s*(.*?)\s*</span>', zs_html, re.DOTALL)
+        ]
+        if fusions:
+            max_idx = max(range(len(fusions)), key=lambda i: fusions[i])
+            info.max_pet_fusion = fusions[max_idx]
+            info.max_pet_fusion_name = (
+                pet_names[max_idx] if max_idx < len(pet_names) else "?"
+            )
+
+    info.qian_level, info.kun_level = _parse_stove_levels(html)
+
+    rides = obj.get("tujianInfo", {}).get("playerExRideInfo", [])
+    info.permanent_mounts = [
+        r["name"] for r in rides
+        if isinstance(r, dict) and not r.get("useTimeDesc")
+    ]
+
+    pm = re.search(r'ui-money-color">[￥¥]?([\d,]+)', html)
+    if pm:
+        info.price = int(pm.group(1).replace(",", ""))
+
+    sm = re.search(r'所在区服：([^<]+)', html)
+    if sm:
+        info.server_info = (
+            sm.group(1).replace("&nbsp;", " ").replace("&#38;", "&").strip()
+        )
+
+    return info
+
+
+def _fmt(n: int | float) -> str:
+    if isinstance(n, float):
+        return f"{n:.1f}"
+    if abs(n) >= 10000:
+        w = n / 10000
+        return f"{w:g}W" if w == int(w) else f"{w:.1f}W"
+    return str(n)
+
+
+def _range_check(val, lo, hi, name: str) -> str | None:
+    if lo <= val <= hi:
+        return None
+    return f"{name}={_fmt(val)}不在{_fmt(lo)}-{_fmt(hi)}"
+
+
+def check_conditions(
+    item: ListItem, detail: DetailInfo | None,
+) -> tuple[list[str], list[str]]:
+    matched: list[str] = []
+    rejects: list[str] = []
+    price = item.price
+    escore = item.equip_score
+
+    within_5min = False
+    if item.list_time:
+        age = datetime.now() - item.list_time
+        if timedelta() <= age <= timedelta(minutes=5):
+            within_5min = True
+        else:
+            rejects.append(
+                f"先决条件✗ 上架已{int(age.total_seconds()//60)}分钟>5分钟, 跳过条件1-6"
+            )
+    else:
+        rejects.append("先决条件✗ 无法解析上架时间, 跳过条件1-6")
+
+    if not within_5min:
+        return matched, rejects
+
+    fails1 = [r for r in [
+        _range_check(price, 100, 101, "价格"),
+        _range_check(escore, 100_000, 250_000, "装备"),
+    ] if r]
+    if not fails1:
+        matched.append("条件1: 价格100-101/装备10W-25W")
+    else:
+        rejects.append(f"条件1✗ {'; '.join(fails1)}")
+
+    if detail is None:
+        rejects.append("条件2-6✗ 详情获取失败")
+        return matched, rejects
+
+    fails2 = [r for r in [
+        _range_check(price, 100, 500, "价格"),
+        _range_check(escore, 5000, 300_000, "装备"),
+        None if detail.qian_level >= 5 else f"体力鼎={detail.qian_level}<5",
+    ] if r]
+    if not fails2:
+        matched.append(f"条件2: 体力鼎{detail.qian_level}级")
+    else:
+        rejects.append(f"条件2✗ {'; '.join(fails2)}")
+
+    fails3 = [r for r in [
+        _range_check(price, 100, 500, "价格"),
+        _range_check(escore, 5000, 300_000, "装备"),
+        None if detail.kun_level >= 5 else f"属性鼎={detail.kun_level}<5",
+    ] if r]
+    if not fails3:
+        matched.append(f"条件3: 属性鼎{detail.kun_level}级")
+    else:
+        rejects.append(f"条件3✗ {'; '.join(fails3)}")
+
+    piao = detail.piao
+    currency_value = (detail.yuan_bao + piao) / 42.5
+    if price > 0 and currency_value > price:
+        matched.append(
+            f"条件4: ({detail.yuan_bao}+{piao})/42.5={currency_value:.0f}>{price}"
+        )
+    else:
+        rejects.append(
+            f"条件4✗ ({detail.yuan_bao}+{piao})/42.5={currency_value:.0f}≤{price}"
+        )
+
+    fails5 = [r for r in [
+        _range_check(price, 100, 300, "价格"),
+        _range_check(escore, 3000, 250_000, "装备"),
+        None if detail.max_pet_fusion >= 10
+        else f"珍兽最高融合={detail.max_pet_fusion}<10",
+    ] if r]
+    if not fails5:
+        matched.append(f"条件5: 珍兽融合{detail.max_pet_fusion}({detail.max_pet_fusion_name})")
+    else:
+        rejects.append(f"条件5✗ {'; '.join(fails5)}")
+
+    fails6 = [r for r in [
+        _range_check(price, 100, 200, "价格"),
+        _range_check(escore, 3000, 200_000, "装备"),
+        _range_check(detail.gem_score, 350, 1000, "宝石"),
+    ] if r]
+    if not fails6:
+        matched.append(f"条件6: 宝石评分{detail.gem_score}")
+    else:
+        rejects.append(f"条件6✗ {'; '.join(fails6)}")
+
+    return matched, rejects
+
+
+def needs_detail(item: ListItem) -> bool:
+    p = item.price
+    e = item.equip_score
+    if 100 <= p <= 101 and 100_000 <= e <= 250_000:
+        return True
+    if 100 <= p <= 500 and 5000 <= e <= 300_000:
+        return True
+    if p <= 100_000:
+        return True
+    if 100 <= p <= 300 and 3000 <= e <= 250_000:
+        return True
+    if 100 <= p <= 200 and 3000 <= e <= 200_000:
+        return True
+    return False
+
+
+def fetch_with_retry(
+    client: httpx.Client, url: str, retries: int = 10,
+) -> httpx.Response:
+    """Simple fetch with retries on network error. On 403, sleep and retry."""
+    for attempt in range(retries):
+        try:
+            resp = client.get(url)
+            if "https://ssl.captcha.qq.com/TCaptcha.js" in resp.text:
+                log(f"触发滑块验证")
+                t = TDC(client, client.headers["User-Agent"], url)
+
+                captcha_result = t.verify()
+                match = re.search(r'var\s+seqid\s*=\s*"([^"]+)"', resp.text)
+
+                if match:
+                    seq_id = match.group(1)
+                    captcha_result.append(seq_id)
+
+                    data = "\n".join(captcha_result)
+                    response = client.post("http://tl.cyg.changyou.com/WafCaptcha", content=data)
+                    if response.status_code == 200:
+                        log("验证成功")
+                    continue
+            if resp.status_code == 403:
+                wait = min(10 * (attempt + 1), 60)
+                log(f"收到 403 (第{attempt+1}次)，等待 {wait}s 后重试...")
+                time.sleep(wait)
+                continue
+            resp.raise_for_status()
+            return resp
+        except httpx.HTTPStatusError:
+            raise
+        except Exception:
+            if attempt >= retries - 1:
+                raise
+            time.sleep(2)
+    raise RuntimeError(f"请求失败，已重试 {retries} 次: {url}")
+
+
+def send_dingtalk(
+    client: httpx.Client, webhook_url: str, title: str, text: str,
+) -> tuple[bool, str]:
+    clean = text.replace("### ", "").replace("**", "").replace("- ", "  ")
+    payload = {
+        "msgtype": "text",
+        "text": {"content": f"{title}\n{clean}"},
+    }
+    try:
+        resp = client.post(webhook_url, json=payload, timeout=10)
+        result = resp.json()
+        ok = result.get("errcode", -1) == 0
+        return ok, result.get("errmsg", str(result))
+    except Exception as exc:
+        return False, str(exc)
+
+
+def build_detail_text(sn: str, detail: DetailInfo) -> str:
+    list_time = parse_list_time(sn)
+    lt = list_time.strftime("%Y-%m-%d %H:%M:%S") if list_time else "未知"
+    mounts = "、".join(detail.permanent_mounts) if detail.permanent_mounts else "无"
+    p = detail.price
+    e = detail.equip_score
+    cv = (detail.yuan_bao + detail.piao) / 42.5
+    detail_url = f"{BASE_URL}/goods/char_detail?serial_num={sn}"
+
+    def _io(v, lo, hi):
+        return "∈" if lo <= v <= hi else "∉"
+
+    def _yn(b):
+        return "✓" if b else "✗"
+
+    lines = [
+        f"[详情] {detail_url}",
+        f"===================详情=======================",
+        f"  门派: {detail.menpai}  等级: {detail.level}",
+        f"  价格: {p} 元",
+        f"  装备评分: {e}",
+        f"  宝石评分(修炼): {detail.gem_score}",
+        f"  体力鼎(满品数): {detail.qian_level}",
+        f"  属性鼎(满品数): {detail.kun_level}",
+        f"  珍兽最高融合: {detail.max_pet_fusion}({detail.max_pet_fusion_name})",
+        f"  不绑元宝: {detail.yuan_bao}  (绑定: {detail.bind_yuan_bao})",
+        f"  元宝票: {detail.piao}",
+        f"  (不绑元宝{detail.yuan_bao}+票{detail.piao})/42.5={cv:.1f}"
+        f"  {'>' if cv > p else '≤'} 价格{p}",
+        f"  永久坐骑: {mounts}",
+        f"  上架时间: {lt}",
+        f"  区服: {detail.server_info[:60]}",
+        f"  ---- 筛选条件逐项 ----",
+        f"  条件1: 价格{p}{_io(p,100,101)}[100,101]"
+        f"  装备{_fmt(e)}{_io(e,100000,250000)}[10W,25W]"
+        f"  → {_yn(100<=p<=101 and 100000<=e<=250000)}",
+        f"  条件2: 价格{p}{_io(p,100,500)}[100,500]"
+        f"  装备{_fmt(e)}{_io(e,5000,300000)}[5000,30W]"
+        f"  体力鼎{detail.qian_level}{'≥' if detail.qian_level>=5 else '<'}5"
+        f"  → {_yn(100<=p<=500 and 5000<=e<=300000 and detail.qian_level>=5)}",
+        f"  条件3: 价格{p}{_io(p,100,500)}[100,500]"
+        f"  装备{_fmt(e)}{_io(e,5000,300000)}[5000,30W]"
+        f"  属性鼎{detail.kun_level}{'≥' if detail.kun_level>=5 else '<'}5"
+        f"  → {_yn(100<=p<=500 and 5000<=e<=300000 and detail.kun_level>=5)}",
+        f"  条件4: ({detail.yuan_bao}+{detail.piao})/42.5={cv:.1f}"
+        f"  {'>' if cv>p else '≤'} {p}"
+        f"  → {_yn(p>0 and cv>p)}",
+        f"  条件5: 价格{p}{_io(p,100,300)}[100,300]"
+        f"  装备{_fmt(e)}{_io(e,3000,250000)}[3000,25W]"
+        f"  融合{detail.max_pet_fusion}{'≥' if detail.max_pet_fusion>=10 else '<'}10"
+        f"  → {_yn(100<=p<=300 and 3000<=e<=250000 and detail.max_pet_fusion>=10)}",
+        f"  条件6: 价格{p}{_io(p,100,200)}[100,200]"
+        f"  装备{_fmt(e)}{_io(e,3000,200000)}[3000,20W]"
+        f"  宝石{detail.gem_score}{_io(detail.gem_score,350,1000)}[350,1000]"
+        f"  → {_yn(100<=p<=200 and 3000<=e<=200000 and 350<=detail.gem_score<=1000)}",
+        "=" * 46,
+    ]
+    return "\n".join(lines)
+
+
+def build_dd_message(item: ListItem, detail: DetailInfo | None, matched: list[str]) -> str:
+    now_str = datetime.now().strftime("%H:%M:%S")
+    menpai = detail.menpai if detail else item.name.split()[0]
+    mounts = (
+        "、".join(detail.permanent_mounts)
+        if detail and detail.permanent_mounts else "无"
+    )
+    list_time = (
+        item.list_time.strftime("%Y-%m-%dT%H:%M:%S")
+        if item.list_time else "未知"
+    )
+    lines = [
+        "【新账号上架通知】",
+        f"符合条件: {', '.join(matched)}",
+        "",
+        f"商品链接: {item.detail_url}",
+        "",
+        f"  门派: {menpai}",
+        f"  价格: {item.price} 元",
+        f"  装备评分: {item.equip_score}",
+    ]
+    if detail:
+        lines.extend([
+            f"  宝石评分: {detail.gem_score}",
+            f"  体力鼎: {detail.qian_level}",
+            f"  属性鼎: {detail.kun_level}",
+            f"  珍兽融合: {detail.max_pet_fusion}({detail.max_pet_fusion_name})",
+            f"  不绑元宝: {detail.yuan_bao}",
+            f"  永久坐骑: {mounts}",
+        ])
+    lines.extend([
+        f"  上架时间: {list_time}",
+        f"  发现时间: {now_str}",
+    ])
+    return "\n".join(lines)
+
+
+def log(msg: str):
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def run(cfg: dict):
+    url = cfg["url"]
+    interval = cfg["interval"]
+    max_pages = cfg["max_pages"]
+    detail_threads = cfg.get("detail_threads", 3)
+    dingtalk_url = cfg["dingtalk_url"]
+    verbose = cfg["verbose"]
+    notified = load_notified()
+    log(f"已加载 {len(notified)} 条历史推送记录")
+
+    headers = {
+        "User-Agent": _random_ua(),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Accept-Encoding": "gzip, deflate",
+        "Referer": DEFAULT_LIST_URL,
+        "Cache-Control": "max-age=0",
+    }
+
+    log(f"监控启动 间隔{interval}秒 页数{max_pages} 详情线程{detail_threads}"
+        f" 详细日志{'开' if verbose else '关'}")
+    log(f"URL: {url}")
+
+    with httpx.Client(
+        headers=headers,
+        follow_redirects=True,
+        timeout=httpx.Timeout(30.0, connect=10.0),
+        transport=httpx.HTTPTransport(retries=2),
+    ) as client:
+        while True:
+            try:
+                _cycle(client, url, max_pages, detail_threads,
+                       dingtalk_url, verbose, notified)
+            except Exception as exc:
+                log(f"[错误] {exc}")
+            # 每轮结束清空 Cookie，下一轮以干净状态请求，避免 WAF 关联会话
+            client.cookies.clear()
+            for _ in range(interval * 10):
+                time.sleep(0.1)
+
+def _cycle(
+    client: httpx.Client,
+    url: str,
+    max_pages: int,
+    detail_threads: int,
+    dingtalk_url: str,
+    verbose: bool,
+    notified: set[str],
+):
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    # ── 获取多页列表 ──────────────────────────────────────────────
+    all_items: list[ListItem] = []
+    for page in range(1, max_pages + 1):
+        if "page_num=" in url:
+            page_url = re.sub(r'page_num=\d+', f'page_num={page}', url)
+        elif "?" in url:
+            page_url = f"{url}&page_num={page}"
+        else:
+            page_url = f"{url}?page_num={page}"
+        try:
+            resp = fetch_with_retry(client, page_url)
+            items = parse_listing_page(resp.text)
+            all_items.extend(items)
+            if not items:
+                break
+        except Exception as exc:
+            log(f"第{page}页获取失败(重试10次): {exc}")
+            break
+
+    # ── 筛选需要取详情的商品（5分钟内 + 预过滤）─────────────────
+    to_check: list[ListItem] = []
+    for item in all_items:
+        if item.serial_num in notified:
+            continue
+        if item.list_time:
+            age = datetime.now() - item.list_time
+            if age > timedelta(minutes=5):
+                continue
+        if not needs_detail(item):
+            continue
+        to_check.append(item)
+
+    log(f"获取 {len(all_items)} 个商品 ({max_pages}页)，5分钟内待检查 {len(to_check)} 个")
+
+    # ── 单线程串行获取详情，每次请求后延迟1秒 ───────────────────
+    details: dict[str, DetailInfo | None] = {}
+
+    for item in to_check:
+        lt = item.list_time.strftime("%H:%M:%S") if item.list_time else "?"
+        try:
+            resp = fetch_with_retry(client, item.detail_url)
+            det = parse_detail_page(resp.text)
+            menpai = det.menpai if det else "?"
+            log(f"  详情: {item.name} ￥{item.price} 装备{item.equip_score} 上架{lt} → {menpai}")
+            details[item.serial_num] = det
+        except Exception as exc:
+            log(f"  详情失败: {item.name} ￥{item.price} 上架{lt} → {exc}")
+            details[item.serial_num] = None
+        # 延迟1秒，降低请求频率
+        random_delay = random.uniform(4, 5)
+        time.sleep(random_delay)
+
+    # ── 逐个检查条件 + 推送 ───────────────────────────────────────
+    notify_count = 0
+    for item in to_check:
+        detail = details.get(item.serial_num)
+
+        if detail and verbose:
+            print(build_detail_text(item.serial_num, detail), flush=True)
+
+        matched, rejects = check_conditions(item, detail)
+        if rejects and verbose:
+            print("  不满足: " + " / ".join(rejects), flush=True)
+        if not matched:
+            continue
+
+        notify_count += 1
+        menpai = detail.menpai if detail else "?"
+        cond_text = ", ".join(matched)
+
+        log(f"★匹配: {menpai} ￥{item.price} → {cond_text}")
+        if detail:
+            print(build_detail_text(item.serial_num, detail), flush=True)
+
+        if dingtalk_url:
+            dd_title = f"新账号上架: {menpai} ￥{item.price}"
+            dd_body = build_dd_message(item, detail, matched)
+            ok, msg = send_dingtalk(client, dingtalk_url, dd_title, dd_body)
+            log(f"  → 钉钉{'成功' if ok else '失败: ' + msg}")
+
+        notified.add(item.serial_num)
+        save_notified(notified)
+
+    log(f"本轮: 检查{len(to_check)} 通知{notify_count} 累计已通知{len(notified)}")
+
+# def _cycle(
+#     client: httpx.Client,
+#     url: str,
+#     max_pages: int,
+#     detail_threads: int,
+#     dingtalk_url: str,
+#     verbose: bool,
+#     notified: set[str],
+# ):
+#     from concurrent.futures import ThreadPoolExecutor, as_completed
+
+#     # ── 获取多页列表 ──────────────────────────────────────────────
+#     all_items: list[ListItem] = []
+#     for page in range(1, max_pages + 1):
+#         if "page_num=" in url:
+#             page_url = re.sub(r'page_num=\d+', f'page_num={page}', url)
+#         elif "?" in url:
+#             page_url = f"{url}&page_num={page}"
+#         else:
+#             page_url = f"{url}?page_num={page}"
+#         try:
+#             resp = fetch_with_retry(client, page_url)
+#             items = parse_listing_page(resp.text)
+#             all_items.extend(items)
+#             if not items:
+#                 break
+#         except Exception as exc:
+#             log(f"第{page}页获取失败(重试10次): {exc}")
+#             break
+
+#     # ── 筛选需要取详情的商品（5分钟内 + 预过滤）─────────────────
+#     to_check: list[ListItem] = []
+#     for item in all_items:
+#         if item.serial_num in notified:
+#             continue
+#         if item.list_time:
+#             age = datetime.now() - item.list_time
+#             if age > timedelta(minutes=5):
+#                 continue
+#         if not needs_detail(item):
+#             continue
+#         to_check.append(item)
+
+#     log(f"获取 {len(all_items)} 个商品 ({max_pages}页)，5分钟内待检查 {len(to_check)} 个")
+
+#     # ── 多线程并发获取详情 ────────────────────────────────────────
+#     details: dict[str, DetailInfo | None] = {}
+
+#     def _fetch_one(item: ListItem) -> tuple[str, DetailInfo | None]:
+#         lt = item.list_time.strftime("%H:%M:%S") if item.list_time else "?"
+#         try:
+#             resp = fetch_with_retry(client, item.detail_url)
+#             det = parse_detail_page(resp.text)
+#             menpai = det.menpai if det else "?"
+#             log(f"  详情: {item.name} ￥{item.price} 装备{item.equip_score} 上架{lt} → {menpai}")
+#             return item.serial_num, det
+#         except Exception as exc:
+#             log(f"  详情失败: {item.name} ￥{item.price} 上架{lt} → {exc}")
+#             return item.serial_num, None
+
+#     workers = min(detail_threads, len(to_check)) if to_check else 1
+#     with ThreadPoolExecutor(max_workers=workers) as pool:
+#         futs = {pool.submit(_fetch_one, it): it for it in to_check}
+#         for fut in as_completed(futs):
+#             sn, det = fut.result()
+#             details[sn] = det
+
+    # ── 逐个检查条件 + 推送 ───────────────────────────────────────
+    # notify_count = 0
+    # for item in to_check:
+    #     detail = details.get(item.serial_num)
+
+    #     if detail and verbose:
+    #         print(build_detail_text(item.serial_num, detail), flush=True)
+
+    #     matched, rejects = check_conditions(item, detail)
+    #     if rejects and verbose:
+    #         print("  不满足: " + " / ".join(rejects), flush=True)
+    #     if not matched:
+    #         continue
+
+    #     notify_count += 1
+    #     menpai = detail.menpai if detail else "?"
+    #     cond_text = ", ".join(matched)
+
+    #     log(f"★匹配: {menpai} ￥{item.price} → {cond_text}")
+    #     if detail:
+    #         print(build_detail_text(item.serial_num, detail), flush=True)
+
+    #     if dingtalk_url:
+    #         dd_title = f"新账号上架: {menpai} ￥{item.price}"
+    #         dd_body = build_dd_message(item, detail, matched)
+    #         ok, msg = send_dingtalk(client, dingtalk_url, dd_title, dd_body)
+    #         log(f"  → 钉钉{'成功' if ok else '失败: ' + msg}")
+
+    #     notified.add(item.serial_num)
+    #     save_notified(notified)
+
+    # log(f"本轮: 检查{len(to_check)} 通知{notify_count} 累计已通知{len(notified)}")
+
+
+def _make_client() -> httpx.Client:
+    """创建带浏览器 UA 的 httpx 客户端。"""
+    return httpx.Client(
+        headers={
+            "User-Agent": _random_ua(),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+            "Referer": DEFAULT_LIST_URL,
+            "Cache-Control": "max-age=0",
+        },
+        follow_redirects=True,
+        timeout=httpx.Timeout(30.0, connect=10.0),
+        transport=httpx.HTTPTransport(retries=2),
+    )
+
+def test_detail(cfg: dict):
+    """测试获取详情"""
+    sn = cfg.get("test_serial_num", "")
+    if not sn:
+        log("test_serial_num 未配置")
+        return
+    detail_url = f"{BASE_URL}/goods/char_detail?serial_num={sn}"
+    log(f"测试获取详情: {detail_url}")
+
+    with _make_client() as client:
+        try:
+            resp = fetch_with_retry(client, detail_url)
+            detail = parse_detail_page(resp.text)
+            if not detail:
+                log("解析失败: 未找到 charObj")
+                return
+            print(build_detail_text(sn, detail), flush=True)
+        except Exception as exc:
+            log(f"获取失败: {exc}")
+
+
+def test_dingtalk(cfg: dict):
+    """测试钉钉推送 (用详情数据发送)"""
+    sn = cfg.get("test_serial_num", "")
+    dd_url = cfg.get("dingtalk_url", "")
+    if not sn:
+        log("test_serial_num 未配置")
+        return
+    if not dd_url:
+        log("dingtalk_url 未配置")
+        return
+
+    detail_url = f"{BASE_URL}/goods/char_detail?serial_num={sn}"
+    log(f"测试钉钉推送: 获取详情 {sn} ...")
+
+    with _make_client() as client:
+        try:
+            resp = fetch_with_retry(client, detail_url)
+            detail = parse_detail_page(resp.text)
+            if not detail:
+                log("解析失败: 未找到 charObj")
+                return
+
+            print(build_detail_text(sn, detail), flush=True)
+
+            item = ListItem()
+            item.serial_num = sn
+            item.detail_url = detail_url
+            item.name = f"{detail.menpai} Lv{detail.level}"
+            item.price = detail.price
+            item.equip_score = detail.equip_score
+            item.list_time = parse_list_time(sn)
+
+            matched, _ = check_conditions(item, detail)
+            if not matched:
+                matched = ["测试推送"]
+
+            dd_title = f"测试: {detail.menpai} ￥{detail.price}"
+            dd_body = build_dd_message(item, detail, matched)
+            log("发送钉钉消息...")
+            ok, msg = send_dingtalk(client, dd_url, dd_title, dd_body)
+            if ok:
+                log("钉钉推送成功!")
+            else:
+                log(f"钉钉推送失败: {msg}")
+        except Exception as exc:
+            log(f"失败: {exc}")
+
+
+def main():
+
+    config_path = DEFAULT_CONFIG_FILE
+    command = "monitor"
+
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("test_detail", "test_dingtalk", "help"):
+            command = arg
+        elif not arg.startswith("-"):
+            config_path = Path(arg)
+        i += 1
+
+    if command == "help":
+        print(
+            "用法:\n"
+            "  python cyg_monitor_simple.py                  # 启动监控\n"
+            "  python cyg_monitor_simple.py test_detail      # 测试获取详情\n"
+            "  python cyg_monitor_simple.py test_dingtalk    # 测试钉钉推送\n"
+            "  python cyg_monitor_simple.py help             # 显示帮助\n"
+        )
+        return
+
+    cfg = load_config(config_path)
+    log(f"配置文件: {config_path}")
+
+    if command == "test_detail":
+        test_detail(cfg)
+    elif command == "test_dingtalk":
+        test_dingtalk(cfg)
+    else:
+        try:
+            run(cfg)
+        except KeyboardInterrupt:
+            log("监控已停止 (Ctrl+C)")
+
+
+if __name__ == "__main__":
+    main()
