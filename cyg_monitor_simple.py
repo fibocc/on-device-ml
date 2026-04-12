@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import sys
 import re
 import json
@@ -14,14 +16,15 @@ import hashlib
 import os
 import ddddocr
 import execjs
-import requests
 from PIL import Image
 import base64
 from urllib.parse import urlparse, urlunparse
-import time
 import random
 
-TDC_PATH = "/Users/tututu/Downloads/file/simple2/tdc.js"
+_PROXY_ROTATE_INDEX = 0
+
+# 与脚本同目录放置 tdc.js（从原 simple2 目录拷贝即可）
+TDC_PATH = Path(__file__).resolve().with_name("tdc.js")
 
 class TDC:
     def __init__(self, client: httpx.Client, ua, ref):
@@ -35,12 +38,20 @@ class TDC:
     def md5(text):
         return hashlib.md5(text.encode('utf-8')).hexdigest()
 
-    @staticmethod
-    def download_img(img_path, img_url):
-        os.makedirs(os.path.dirname(img_path), exist_ok=True)
-        with open(img_path, 'wb') as f:
-            response = requests.get(img_url, stream=True)
-            f.write(response.content)
+    def download_img(self, img_path: str, img_url: str) -> None:
+        parent = os.path.dirname(img_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        r = self.client.get(
+            img_url,
+            headers={
+                "User-Agent": self.ua,
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                "Referer": self.ref,
+            },
+        )
+        r.raise_for_status()
+        Path(img_path).write_bytes(r.content)
 
     def get_pa_calc(self, prefix, md5_str):
         u = 0
@@ -118,11 +129,19 @@ class TDC:
         prefix = json_data['data']['comm_captcha_cfg']['pow_cfg']['prefix']
         ms = json_data['data']['comm_captcha_cfg']['pow_cfg']['md5']
         pa, calc_time = self.get_pa_calc(prefix, ms)
-        resp = requests.get(f'{self.base_url}{tdc_path}')
+        tdc_resp = self.client.get(
+            f"{self.base_url}{tdc_path}",
+            headers={
+                "User-Agent": self.ua,
+                "Accept": "*/*",
+                "Referer": "http://tl.cyg.changyou.com/",
+            },
+        )
+        tdc_resp.raise_for_status()
 
         with open(TDC_PATH, "r") as f:
             js_code = f.read()
-            js_code = js_code.replace("#{tdc_code}", resp.text)
+            js_code = js_code.replace("#{tdc_code}", tdc_resp.text)
             js_code = js_code.replace("#{ref}", self.ref)
             js_code = js_code.replace("#{ua}", self.ua)
 
@@ -133,8 +152,8 @@ class TDC:
         height = json_data['data']['dyn_show_info']['fg_elem_list'][1]['init_pos'][1]
         bg_path = os.path.join('img', 'bg.png')
         slice_path = os.path.join('img', 'slice.png')
-        self.download_img(bg_path, f'{self.base_url}{bg_img}')
-        self.download_img(slice_path, f'{self.base_url}{slice_img}')
+        self.download_img(bg_path, f"{self.base_url}{bg_img}")
+        self.download_img(slice_path, f"{self.base_url}{slice_img}")
 
         with Image.open(slice_path) as img:
             cropped_img = img.crop((139, 493, 260, 605))
@@ -189,6 +208,7 @@ DEFAULT_DINGTALK = (
 
 DEFAULT_CONFIG_FILE = Path(__file__).with_name("cyg_cli_config.json")
 
+# 合规代理与降频仍取决于站点策略；以下仅降低单 IP 与固定节拍风险
 DEFAULT_CONFIG = {
     "url": DEFAULT_LIST_URL,
     "interval": 30,
@@ -197,6 +217,19 @@ DEFAULT_CONFIG = {
     "dingtalk_url": DEFAULT_DINGTALK,
     "verbose": False,
     "test_serial_num": "202603231611265103",
+    # 单代理 URL；与 proxies 都未设置时使用环境变量 HTTPS_PROXY / HTTP_PROXY
+    "proxy": "",
+    # 多代理列表，监控时每轮轮换（与 proxy 互斥，优先 proxy）
+    "proxies": [],
+    # 轮询间隔抖动，如 0.1 表示在 interval 上 ±10%（默认略抖动以降低固定节拍特征）
+    "interval_jitter_ratio": 0.08,
+    # 列表翻页之间的休眠（秒）
+    "page_delay_sec": 0.0,
+    # 详情页请求之间的随机间隔（秒）；封 IP 风险高时可酌情调大
+    "detail_delay_min_sec": 4.0,
+    "detail_delay_max_sec": 6.0,
+    # 遇 403/429 时将代理轮换索引 +1，仅对 proxies 多地址生效，下轮监控使用下一出口
+    "rotate_proxy_on_rate_limit": False,
 }
 
 MENPAI_MAP = {
@@ -249,6 +282,82 @@ def load_config(path: Path) -> dict:
         json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=2)
     log(f"已生成默认配置: {path}")
     return dict(DEFAULT_CONFIG)
+
+
+def _proxy_log_label(proxy: str | None) -> str:
+    if not proxy:
+        return "无"
+    if "@" in proxy:
+        return "已设置(凭证已隐藏)"
+    return proxy
+
+
+def _resolve_proxy(cfg: dict, *, rotate: bool = False) -> str | None:
+    """返回 httpx 可用的代理 URL。proxies 多地址时在 rotate=True 下按轮递增轮换。"""
+    global _PROXY_ROTATE_INDEX
+    single = (cfg.get("proxy") or "").strip()
+    if single:
+        return single
+    plist = cfg.get("proxies")
+    if isinstance(plist, list):
+        urls = [str(u).strip() for u in plist if str(u).strip()]
+        if urls:
+            if rotate:
+                u = urls[_PROXY_ROTATE_INDEX % len(urls)]
+                _PROXY_ROTATE_INDEX += 1
+                return u
+            return urls[0]
+    return (os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "").strip() or None
+
+
+def _bump_proxy_index_for_rate_limit(cfg: dict | None, status_code: int) -> None:
+    """403/429 时增加轮换索引，仅多代理池生效；本轮 Client 不变，下轮 run 选下一代理。"""
+    if not cfg or not cfg.get("rotate_proxy_on_rate_limit"):
+        return
+    if (cfg.get("proxy") or "").strip():
+        return
+    plist = cfg.get("proxies")
+    if not isinstance(plist, list):
+        return
+    urls = [str(u).strip() for u in plist if str(u).strip()]
+    if len(urls) <= 1:
+        return
+    global _PROXY_ROTATE_INDEX
+    _PROXY_ROTATE_INDEX += 1
+    log(f"因 HTTP {status_code} 切换下一代理槽位（下轮监控生效，本轮仍使用当前连接）")
+
+
+def _browser_headers() -> dict[str, str]:
+    return {
+        "User-Agent": _random_ua(),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Accept-Encoding": "gzip, deflate",
+        "Referer": DEFAULT_LIST_URL,
+        "Cache-Control": "max-age=0",
+    }
+
+
+def _make_client(
+    headers: dict[str, str] | None = None,
+    proxy: str | None = None,
+) -> httpx.Client:
+    kw: dict = {
+        "headers": headers or _browser_headers(),
+        "follow_redirects": True,
+        "timeout": httpx.Timeout(30.0, connect=10.0),
+        "transport": httpx.HTTPTransport(retries=2),
+    }
+    if proxy:
+        kw["proxy"] = proxy
+    return httpx.Client(**kw)
+
+
+def _make_client_from_cfg(cfg: dict) -> httpx.Client:
+    return _make_client(
+        headers=_browser_headers(),
+        proxy=_resolve_proxy(cfg, rotate=False),
+    )
 
 
 class ListItem:
@@ -596,37 +705,119 @@ def needs_detail(item: ListItem) -> bool:
     return False
 
 
+def _retry_after_seconds(resp: httpx.Response, cap: int = 120) -> int | None:
+    raw = resp.headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        sec = int(str(raw).strip())
+        return min(max(sec, 1), cap)
+    except ValueError:
+        return None
+
+
+def _backoff_rate_limited(resp: httpx.Response, attempt: int, code: int) -> None:
+    ra = _retry_after_seconds(resp)
+    if ra is not None:
+        log(f"收到 HTTP {code} Retry-After={ra}s，等待...")
+        time.sleep(ra)
+        return
+    wait = min(10 * (attempt + 1), 120)
+    log(f"收到 HTTP {code} (第{attempt+1}次)，等待 {wait}s 后重试...")
+    time.sleep(wait)
+
+
+# 单次 fetch 内滑块最多尝试轮数（与外层 403 重试独立，避免 10 次快速打满风控）
+_MAX_CAPTCHA_SOLVE_ROUNDS = 20
+
+_SEQID_PATTERNS = (
+    re.compile(r'var\s+seqid\s*=\s*"([^"]+)"'),
+    re.compile(r"seqid\s*=\s*['\"]([^'\"]+)['\"]"),
+)
+
+
+def _extract_seqid(html: str) -> str | None:
+    for pat in _SEQID_PATTERNS:
+        m = pat.search(html)
+        if m:
+            return m.group(1)
+    return None
+
+
 def fetch_with_retry(
-    client: httpx.Client, url: str, retries: int = 10,
+    client: httpx.Client,
+    url: str,
+    retries: int = 10,
+    cfg: dict | None = None,
 ) -> httpx.Response:
-    """Simple fetch with retries on network error. On 403, sleep and retry."""
+    """带重试的 GET。滑块在内层循环中处理并带退避；403/429/502/503 与 Retry-After 退避。"""
     for attempt in range(retries):
         try:
             resp = client.get(url)
-            if "https://ssl.captcha.qq.com/TCaptcha.js" in resp.text:
-                log(f"触发滑块验证")
+
+            captcha_round = 0
+            while (
+                "https://ssl.captcha.qq.com/TCaptcha.js" in resp.text
+                and captcha_round < _MAX_CAPTCHA_SOLVE_ROUNDS
+            ):
+                captcha_round += 1
+                log(f"触发滑块验证 ({captcha_round}/{_MAX_CAPTCHA_SOLVE_ROUNDS})")
                 t = TDC(client, client.headers["User-Agent"], url)
-
-                captcha_result = t.verify()
-                match = re.search(r'var\s+seqid\s*=\s*"([^"]+)"', resp.text)
-
-                if match:
-                    seq_id = match.group(1)
-                    captcha_result.append(seq_id)
-
-                    data = "\n".join(captcha_result)
-                    response = client.post("http://tl.cyg.changyou.com/WafCaptcha", content=data)
-                    if response.status_code == 200:
-                        log("验证成功")
+                try:
+                    captcha_result = t.verify()
+                except Exception as exc:
+                    log(f"滑块计算异常: {exc}")
+                    time.sleep(random.uniform(5.0, 10.0))
+                    resp = client.get(url)
                     continue
-            if resp.status_code == 403:
-                wait = min(10 * (attempt + 1), 60)
-                log(f"收到 403 (第{attempt+1}次)，等待 {wait}s 后重试...")
-                time.sleep(wait)
+
+                seq_id = _extract_seqid(resp.text)
+                if not seq_id:
+                    log("页面中未找到 seqid，无法提交 WafCaptcha，稍后重试")
+                    time.sleep(random.uniform(4.0, 8.0))
+                    resp = client.get(url)
+                    continue
+
+                captcha_result.append(seq_id)
+                data = "\n".join(captcha_result)
+                waf = client.post(
+                    "http://tl.cyg.changyou.com/WafCaptcha",
+                    content=data,
+                    headers={
+                        "Content-Type": "text/plain;charset=UTF-8",
+                        "Referer": url,
+                        "Origin": "http://tl.cyg.changyou.com",
+                    },
+                )
+                if waf.status_code == 200:
+                    log("WafCaptcha 提交成功，等待后重新请求页面")
+                    time.sleep(random.uniform(1.2, 3.0))
+                else:
+                    snippet = (waf.text or "")[:400].replace("\n", " ")
+                    log(
+                        f"WafCaptcha 失败 HTTP {waf.status_code}，"
+                        f"退避后重试… 响应摘要: {snippet}"
+                    )
+                    time.sleep(random.uniform(8.0, 16.0))
+
+                resp = client.get(url)
+
+            if "https://ssl.captcha.qq.com/TCaptcha.js" in resp.text:
+                raise RuntimeError(
+                    f"滑块验证已超过 {_MAX_CAPTCHA_SOLVE_ROUNDS} 轮仍未通过: {url}"
+                )
+
+            if resp.status_code in (403, 429, 502, 503):
+                if resp.status_code in (403, 429):
+                    _bump_proxy_index_for_rate_limit(cfg, resp.status_code)
+                _backoff_rate_limited(resp, attempt, resp.status_code)
                 continue
             resp.raise_for_status()
             return resp
         except httpx.HTTPStatusError:
+            raise
+        except RuntimeError:
+            # 含滑块超限等明确失败，不再占用外层重试
             raise
         except Exception:
             if attempt >= retries - 1:
@@ -755,43 +946,59 @@ def log(msg: str):
 
 def run(cfg: dict):
     url = cfg["url"]
-    interval = cfg["interval"]
+    interval = float(cfg["interval"])
     max_pages = cfg["max_pages"]
     detail_threads = cfg.get("detail_threads", 3)
     dingtalk_url = cfg["dingtalk_url"]
     verbose = cfg["verbose"]
+    jitter = float(cfg.get("interval_jitter_ratio") or 0.0)
+    page_delay_sec = float(cfg.get("page_delay_sec") or 0.0)
+    dmin = float(cfg.get("detail_delay_min_sec") or 4.0)
+    dmax = float(cfg.get("detail_delay_max_sec") or 6.0)
+    if dmax < dmin:
+        dmin, dmax = dmax, dmin
+    rotate_on_rl = bool(cfg.get("rotate_proxy_on_rate_limit"))
     notified = load_notified()
     log(f"已加载 {len(notified)} 条历史推送记录")
 
-    headers = {
-        "User-Agent": _random_ua(),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        "Accept-Encoding": "gzip, deflate",
-        "Referer": DEFAULT_LIST_URL,
-        "Cache-Control": "max-age=0",
-    }
-
-    log(f"监控启动 间隔{interval}秒 页数{max_pages} 详情线程{detail_threads}"
-        f" 详细日志{'开' if verbose else '关'}")
+    jitter_note = f" 抖动±{int(jitter * 100)}%" if jitter > 0 else ""
+    log(
+        f"监控启动 间隔{interval}秒{jitter_note}"
+        f" 页数{max_pages} 详情线程{detail_threads}"
+        f" 翻页间隔{page_delay_sec}s"
+        f" 详情间隔{dmin}~{dmax}s"
+        f" 限流换代理槽位{'开' if rotate_on_rl else '关'}"
+        f" 详细日志{'开' if verbose else '关'}"
+    )
     log(f"URL: {url}")
 
-    with httpx.Client(
-        headers=headers,
-        follow_redirects=True,
-        timeout=httpx.Timeout(30.0, connect=10.0),
-        transport=httpx.HTTPTransport(retries=2),
-    ) as client:
-        while True:
+    while True:
+        proxy = _resolve_proxy(cfg, rotate=True)
+        log(f"本轮代理: {_proxy_log_label(proxy)}")
+        headers = _browser_headers()
+        with _make_client(headers=headers, proxy=proxy) as client:
             try:
-                _cycle(client, url, max_pages, detail_threads,
-                       dingtalk_url, verbose, notified)
+                _cycle(
+                    client,
+                    url,
+                    max_pages,
+                    detail_threads,
+                    dingtalk_url,
+                    verbose,
+                    notified,
+                    cfg,
+                    page_delay_sec=page_delay_sec,
+                )
             except Exception as exc:
                 log(f"[错误] {exc}")
-            # 每轮结束清空 Cookie，下一轮以干净状态请求，避免 WAF 关联会话
             client.cookies.clear()
-            for _ in range(interval * 10):
-                time.sleep(0.1)
+        if jitter > 0:
+            low = interval * (1.0 - jitter)
+            high = interval * (1.0 + jitter)
+            sleep_sec = random.uniform(low, high)
+        else:
+            sleep_sec = interval
+        time.sleep(sleep_sec)
 
 def _cycle(
     client: httpx.Client,
@@ -801,9 +1008,9 @@ def _cycle(
     dingtalk_url: str,
     verbose: bool,
     notified: set[str],
+    cfg: dict,
+    page_delay_sec: float = 0.0,
 ):
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     # ── 获取多页列表 ──────────────────────────────────────────────
     all_items: list[ListItem] = []
     for page in range(1, max_pages + 1):
@@ -814,7 +1021,7 @@ def _cycle(
         else:
             page_url = f"{url}?page_num={page}"
         try:
-            resp = fetch_with_retry(client, page_url)
+            resp = fetch_with_retry(client, page_url, cfg=cfg)
             items = parse_listing_page(resp.text)
             all_items.extend(items)
             if not items:
@@ -822,6 +1029,8 @@ def _cycle(
         except Exception as exc:
             log(f"第{page}页获取失败(重试10次): {exc}")
             break
+        if page < max_pages and page_delay_sec > 0:
+            time.sleep(page_delay_sec)
 
     # ── 筛选需要取详情的商品（5分钟内 + 预过滤）─────────────────
     to_check: list[ListItem] = []
@@ -844,7 +1053,7 @@ def _cycle(
     for item in to_check:
         lt = item.list_time.strftime("%H:%M:%S") if item.list_time else "?"
         try:
-            resp = fetch_with_retry(client, item.detail_url)
+            resp = fetch_with_retry(client, item.detail_url, cfg=cfg)
             det = parse_detail_page(resp.text)
             menpai = det.menpai if det else "?"
             log(f"  详情: {item.name} ￥{item.price} 装备{item.equip_score} 上架{lt} → {menpai}")
@@ -852,9 +1061,11 @@ def _cycle(
         except Exception as exc:
             log(f"  详情失败: {item.name} ￥{item.price} 上架{lt} → {exc}")
             details[item.serial_num] = None
-        # 延迟1秒，降低请求频率
-        random_delay = random.uniform(4, 5)
-        time.sleep(random_delay)
+        d_lo = float(cfg.get("detail_delay_min_sec") or 4.0)
+        d_hi = float(cfg.get("detail_delay_max_sec") or 6.0)
+        if d_hi < d_lo:
+            d_lo, d_hi = d_hi, d_lo
+        time.sleep(random.uniform(d_lo, d_hi))
 
     # ── 逐个检查条件 + 推送 ───────────────────────────────────────
     notify_count = 0
@@ -990,22 +1201,6 @@ def _cycle(
     # log(f"本轮: 检查{len(to_check)} 通知{notify_count} 累计已通知{len(notified)}")
 
 
-def _make_client() -> httpx.Client:
-    """创建带浏览器 UA 的 httpx 客户端。"""
-    return httpx.Client(
-        headers={
-            "User-Agent": _random_ua(),
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Accept-Encoding": "gzip, deflate",
-            "Referer": DEFAULT_LIST_URL,
-            "Cache-Control": "max-age=0",
-        },
-        follow_redirects=True,
-        timeout=httpx.Timeout(30.0, connect=10.0),
-        transport=httpx.HTTPTransport(retries=2),
-    )
-
 def test_detail(cfg: dict):
     """测试获取详情"""
     sn = cfg.get("test_serial_num", "")
@@ -1015,9 +1210,9 @@ def test_detail(cfg: dict):
     detail_url = f"{BASE_URL}/goods/char_detail?serial_num={sn}"
     log(f"测试获取详情: {detail_url}")
 
-    with _make_client() as client:
+    with _make_client_from_cfg(cfg) as client:
         try:
-            resp = fetch_with_retry(client, detail_url)
+            resp = fetch_with_retry(client, detail_url, cfg=cfg)
             detail = parse_detail_page(resp.text)
             if not detail:
                 log("解析失败: 未找到 charObj")
@@ -1041,9 +1236,9 @@ def test_dingtalk(cfg: dict):
     detail_url = f"{BASE_URL}/goods/char_detail?serial_num={sn}"
     log(f"测试钉钉推送: 获取详情 {sn} ...")
 
-    with _make_client() as client:
+    with _make_client_from_cfg(cfg) as client:
         try:
-            resp = fetch_with_retry(client, detail_url)
+            resp = fetch_with_retry(client, detail_url, cfg=cfg)
             detail = parse_detail_page(resp.text)
             if not detail:
                 log("解析失败: 未找到 charObj")

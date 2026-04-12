@@ -1,0 +1,5 @@
+# cyg_monitor_simple.py 第三方依赖
+httpx>=0.27.0
+ddddocr>=1.4.11
+PyExecJS>=1.5.1
+Pillow>=10.0.0
