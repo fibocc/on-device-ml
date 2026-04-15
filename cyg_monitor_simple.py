@@ -219,6 +219,13 @@ DEFAULT_CONFIG = {
     "url": DEFAULT_LIST_URL,
     # 轮与轮之间休眠秒数；0 表示不睡连续刷（易触发风控，按需自调）
     "interval": 0,
+    # 目标: 上架到发现尽量控制在该秒数以内（近似上限，受请求耗时影响）
+    "target_discovery_sec": 90,
+    # 每轮处理开销预留（秒），用于倒推出安全 interval 上限
+    "cycle_reserve_sec": 20,
+    # 轮询间隔保护区间（秒）
+    "min_interval_sec": 45,
+    "max_interval_sec": 75,
     "max_pages": 3,
     "detail_threads": 3,
     "dingtalk_url": DEFAULT_DINGTALK,
@@ -235,6 +242,10 @@ DEFAULT_CONFIG = {
     # 详情页请求之间的间隔（秒）；0 表示不延迟
     "detail_delay_min_sec": 0.0,
     "detail_delay_max_sec": 0.0,
+    # 每轮优先处理最新多少条（建议值，不是硬上限）
+    "max_to_check_per_cycle": 5,
+    # 列表商品“新鲜窗口”（秒）；超过该窗口后本轮停止继续处理更旧商品
+    "list_fresh_window_sec": 300,
     # 遇 403/429 时将代理轮换索引 +1，仅对 proxies 多地址生效，下轮监控使用下一出口
     "rotate_proxy_on_rate_limit": False,
     # True 时用 Playwright 真实浏览器拉列表/详情（需 pip install playwright && playwright install chromium）
@@ -1060,14 +1071,90 @@ def log(msg: str):
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def _compute_safe_interval(cfg: dict, raw_interval: float) -> float:
+    """根据时效目标与风控边界约束轮询间隔。"""
+    target = max(1.0, float(cfg.get("target_discovery_sec", 90)))
+    reserve = max(0.0, float(cfg.get("cycle_reserve_sec", 20)))
+    min_interval = max(1.0, float(cfg.get("min_interval_sec", 45)))
+    max_interval = max(min_interval, float(cfg.get("max_interval_sec", 75)))
+    target_cap = max(min_interval, target - reserve)
+    max_interval = min(max_interval, target_cap)
+
+    if raw_interval <= 0:
+        log(f"策略调整: interval<=0，采用安全间隔 {max_interval}s")
+        return max_interval
+    if raw_interval < min_interval:
+        log(f"策略调整: interval={raw_interval}s 过快，提升到 {min_interval}s")
+        return min_interval
+    if raw_interval > max_interval:
+        log(f"策略调整: interval={raw_interval}s 过慢，压缩到 {max_interval}s")
+        return max_interval
+    return raw_interval
+
+
+def _compute_sleep_seconds(interval: float, jitter: float) -> float:
+    if interval <= 0:
+        return 0.0
+    if jitter > 0:
+        low = interval * (1.0 - jitter)
+        high = interval * (1.0 + jitter)
+        return random.uniform(low, high)
+    return interval
+
+
+def _elapsed_seconds_from_listing(item: ListItem) -> int | None:
+    if not item.list_time:
+        return None
+    elapsed = datetime.now() - item.list_time
+    return max(0, int(elapsed.total_seconds()))
+
+
+def _is_within_notify_age(item: ListItem, cfg: dict) -> bool:
+    """是否仍在允许推送的时效窗口内。"""
+    elapsed = _elapsed_seconds_from_listing(item)
+    if elapsed is None:
+        return False
+    max_age = int(cfg.get("max_notify_age_sec", cfg.get("target_discovery_sec", 90)) or 90)
+    return elapsed <= max_age
+
+
+def _build_to_check(
+    all_items: list[ListItem],
+    notified: set[str],
+    fresh_window_sec: int,
+) -> list[ListItem]:
+    out: list[ListItem] = []
+    seen: set[str] = set()
+    ordered_items = sorted(
+        all_items,
+        key=lambda x: x.list_time or datetime.min,
+        reverse=True,
+    )
+    for item in ordered_items:
+        sn = item.serial_num
+        if not sn or sn in notified or sn in seen:
+            continue
+        if item.list_time is None:
+            continue
+        age_sec = (datetime.now() - item.list_time).total_seconds()
+        if age_sec > fresh_window_sec:
+            # 已按上架时间倒序，遇到超窗后后续只会更旧，可直接截断
+            break
+        if not needs_detail(item):
+            continue
+        seen.add(sn)
+        out.append(item)
+    return out
+
+
 def run(cfg: dict):
     url = cfg["url"]
-    interval = float(cfg["interval"])
+    interval = _compute_safe_interval(cfg, float(cfg["interval"]))
     max_pages = cfg["max_pages"]
     detail_threads = cfg.get("detail_threads", 3)
     dingtalk_url = cfg["dingtalk_url"]
     verbose = cfg["verbose"]
-    jitter = float(cfg.get("interval_jitter_ratio", 0.0))
+    jitter = max(0.0, float(cfg.get("interval_jitter_ratio", 0.0)))
     page_delay_sec = float(cfg.get("page_delay_sec", 0.0))
     dmin = float(cfg.get("detail_delay_min_sec", 0.0))
     dmax = float(cfg.get("detail_delay_max_sec", 0.0))
@@ -1118,6 +1205,7 @@ def run(cfg: dict):
             page_delay_sec,
         )
     else:
+        prev_cycle_seen: set[str] = set()
         while True:
             proxy = _resolve_proxy(cfg, rotate=True)
             log(f"本轮代理: {_proxy_log_label(proxy)}")
@@ -1134,17 +1222,13 @@ def run(cfg: dict):
                         notified,
                         cfg,
                         page_delay_sec=page_delay_sec,
+                        prev_cycle_seen=prev_cycle_seen,
                     )
                 except Exception as exc:
                     log(f"[错误] {exc}")
                 client.cookies.clear()
             if interval > 0:
-                if jitter > 0:
-                    low = interval * (1.0 - jitter)
-                    high = interval * (1.0 + jitter)
-                    sleep_sec = random.uniform(low, high)
-                else:
-                    sleep_sec = interval
+                sleep_sec = _compute_sleep_seconds(interval, jitter)
                 time.sleep(sleep_sec)
 
 
@@ -1167,6 +1251,7 @@ def _run_monitor_browser(
         last_proxy_tag: str | None = None
         context: Any = None
         pw_page: Any = None
+        prev_cycle_seen: set[str] = set()
         try:
             while True:
                 proxy = _resolve_proxy(cfg, rotate=True)
@@ -1199,18 +1284,14 @@ def _run_monitor_browser(
                             cfg,
                             page_delay_sec=page_delay_sec,
                             pw_page=pw_page,
+                            prev_cycle_seen=prev_cycle_seen,
                         )
                     except Exception as exc:
                         log(f"[错误] {exc}")
                     client.cookies.clear()
 
                 if interval > 0:
-                    if jitter > 0:
-                        low = interval * (1.0 - jitter)
-                        high = interval * (1.0 + jitter)
-                        sleep_sec = random.uniform(low, high)
-                    else:
-                        sleep_sec = interval
+                    sleep_sec = _compute_sleep_seconds(interval, jitter)
                     time.sleep(sleep_sec)
         finally:
             if pw_page is not None:
@@ -1230,6 +1311,7 @@ def _cycle(
     cfg: dict,
     page_delay_sec: float = 0.0,
     pw_page: Any | None = None,
+    prev_cycle_seen: set[str] | None = None,
 ):
     # ── 获取多页列表 ──────────────────────────────────────────────
     all_items: list[ListItem] = []
@@ -1252,48 +1334,44 @@ def _cycle(
         if page < max_pages and page_delay_sec > 0:
             time.sleep(page_delay_sec)
 
-    # ── 筛选需要取详情的商品（5分钟内 + 预过滤）─────────────────
-    to_check: list[ListItem] = []
-    for item in all_items:
-        if item.serial_num in notified:
-            continue
-        if item.list_time:
-            age = datetime.now() - item.list_time
-            if age > timedelta(minutes=5):
-                continue
-        if not needs_detail(item):
-            continue
-        to_check.append(item)
+    # ── 筛选需要取详情的商品（5分钟内 + 预过滤 + 去重 + 数量上限）──
+    preferred_check_count = int(cfg.get("max_to_check_per_cycle", 5) or 5)
+    fresh_window_sec = int(cfg.get("list_fresh_window_sec", 300) or 300)
+    to_check = _build_to_check(all_items, notified, fresh_window_sec)
+    priority_count = (
+        min(preferred_check_count, len(to_check))
+        if preferred_check_count > 0
+        else len(to_check)
+    )
 
-    log(f"获取 {len(all_items)} 个商品 ({max_pages}页)，5分钟内待检查 {len(to_check)} 个")
+    log(
+        f"获取 {len(all_items)} 个商品 ({max_pages}页)，"
+        f"待检查 {len(to_check)} 个(优先窗口{priority_count}，建议值{preferred_check_count}，"
+        f"新鲜窗口{fresh_window_sec}s)"
+    )
 
-    # ── 单线程串行获取详情，每次请求后延迟1秒 ───────────────────
-    details: dict[str, DetailInfo | None] = {}
-
+    # ── 单线程串行：每条详情获取后立即判定，命中即推送 ────────────
+    notify_count = 0
+    seen_this_cycle: set[str] = set()
+    prev_seen = prev_cycle_seen if prev_cycle_seen is not None else set()
     for item in to_check:
+        if item.serial_num in prev_seen:
+            log(
+                f"  遇到上一轮已识别商品 {item.serial_num}，"
+                "判定后续更旧数据大概率已覆盖，提前结束本轮"
+            )
+            break
+
+        seen_this_cycle.add(item.serial_num)
         lt = item.list_time.strftime("%H:%M:%S") if item.list_time else "?"
         try:
             html = _fetch_html_unified(cfg, client, pw_page, item.detail_url)
-            det = parse_detail_page(html)
-            menpai = det.menpai if det else "?"
+            detail = parse_detail_page(html)
+            menpai = detail.menpai if detail else "?"
             log(f"  详情: {item.name} ￥{item.price} 装备{item.equip_score} 上架{lt} → {menpai}")
-            details[item.serial_num] = det
         except Exception as exc:
             log(f"  详情失败: {item.name} ￥{item.price} 上架{lt} → {exc}")
-            details[item.serial_num] = None
-        d_lo = float(cfg.get("detail_delay_min_sec", 0.0))
-        d_hi = float(cfg.get("detail_delay_max_sec", 0.0))
-        if d_hi < d_lo:
-            d_lo, d_hi = d_hi, d_lo
-        if d_hi > 0:
-            time.sleep(random.uniform(d_lo, d_hi))
-        elif d_lo > 0:
-            time.sleep(d_lo)
-
-    # ── 逐个检查条件 + 推送 ───────────────────────────────────────
-    notify_count = 0
-    for item in to_check:
-        detail = details.get(item.serial_num)
+            detail = None
 
         if detail and verbose:
             print(build_detail_text(item.serial_num, detail), flush=True)
@@ -1303,12 +1381,19 @@ def _cycle(
             print("  不满足: " + " / ".join(rejects), flush=True)
         if not matched:
             continue
-
         notify_count += 1
         menpai = detail.menpai if detail else "?"
         cond_text = ", ".join(matched)
 
         log(f"★匹配: {menpai} ￥{item.price} → {cond_text}")
+        elapsed_sec = _elapsed_seconds_from_listing(item)
+        if elapsed_sec is None:
+            log("  上架→推送耗时: 未知(上架时间解析失败)")
+        else:
+            log(f"  上架→推送耗时: {elapsed_sec} 秒")
+            target_age = int(cfg.get("target_discovery_sec", 90) or 90)
+            if elapsed_sec > target_age:
+                log(f"  时效提示: 已超过目标{target_age}秒，但仍执行推送以避免漏单")
         if detail:
             print(build_detail_text(item.serial_num, detail), flush=True)
 
@@ -1320,6 +1405,19 @@ def _cycle(
 
         notified.add(item.serial_num)
         save_notified(notified)
+
+        d_lo = float(cfg.get("detail_delay_min_sec", 0.0))
+        d_hi = float(cfg.get("detail_delay_max_sec", 0.0))
+        if d_hi < d_lo:
+            d_lo, d_hi = d_hi, d_lo
+        if d_hi > 0:
+            time.sleep(random.uniform(d_lo, d_hi))
+        elif d_lo > 0:
+            time.sleep(d_lo)
+
+    if prev_cycle_seen is not None:
+        prev_cycle_seen.clear()
+        prev_cycle_seen.update(seen_this_cycle)
 
     log(f"本轮: 检查{len(to_check)} 通知{notify_count} 累计已通知{len(notified)}")
 
