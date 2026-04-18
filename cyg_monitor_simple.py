@@ -59,17 +59,31 @@ class TDC:
         r.raise_for_status()
         Path(img_path).write_bytes(r.content)
 
-    def get_pa_calc(self, prefix, md5_str):
+    @staticmethod
+    def get_pa_calc(
+        prefix: str,
+        md5_str: str,
+        max_attempts: int = 2_000_000,
+        max_seconds: float = 8.0,
+    ) -> tuple[str, int]:
         u = 0
         start_time = int(time.time() * 1000)
+        deadline_ms = start_time + int(max_seconds * 1000)
 
         while True:
-            es = self.md5(prefix + str(u))
+            es = TDC.md5(prefix + str(u))
             if es == md5_str:
                 pa = prefix + str(u)
                 break
-            else:
-                u += 1
+            u += 1
+            if u >= max_attempts:
+                raise TimeoutError(
+                    f"滑块 PoW 超过最大尝试次数({max_attempts})，已中断计算"
+                )
+            if int(time.time() * 1000) >= deadline_ms:
+                raise TimeoutError(
+                    f"滑块 PoW 超过最大耗时({max_seconds}s)，已中断计算"
+                )
 
         end_time = int(time.time() * 1000)
 
@@ -411,7 +425,16 @@ def _playwright_context_options(
 
 def _chromium_launch_kwargs(cfg: dict) -> dict[str, Any]:
     """降低无头被识别概率；可在配置 browser_launch_args 追加字符串。"""
-    out: dict[str, Any] = {"headless": bool(cfg.get("browser_headless", True))}
+    headless = bool(cfg.get("browser_headless", True))
+    # Linux 云服务器常无图形环境；若误配为有头模式，自动回退为无头避免启动失败。
+    if (
+        not headless
+        and sys.platform.startswith("linux")
+        and not os.environ.get("DISPLAY")
+    ):
+        log("检测到 Linux 无 DISPLAY，浏览器模式自动切换为 headless=true")
+        headless = True
+    out: dict[str, Any] = {"headless": headless}
     args = ["--disable-blink-features=AutomationControlled"]
     extra = cfg.get("browser_launch_args")
     if isinstance(extra, list):
@@ -548,12 +571,17 @@ _ICON_FILLED_RE = re.compile(r'<span class="icon icon-\d+">')
 
 
 def parse_list_time(serial_num: str) -> datetime | None:
-    if len(serial_num) < 14:
+    """从 serial_num 前缀解析上架时间。位数变长时前 14 位可能不是合法 YYYYMMDDHHMMSS，需回退到 13 位。"""
+    if len(serial_num) < 13:
         return None
-    try:
-        return datetime.strptime(serial_num[:14], "%Y%m%d%H%M%S")
-    except ValueError:
-        return None
+    for n in (14, 13):
+        if len(serial_num) < n:
+            continue
+        try:
+            return datetime.strptime(serial_num[:n], "%Y%m%d%H%M%S")
+        except ValueError:
+            continue
+    return None
 
 
 def parse_listing_page(html: str) -> list[ListItem]:
