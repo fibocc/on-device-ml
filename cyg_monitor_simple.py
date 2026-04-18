@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 from pathlib import Path
+from contextlib import contextmanager
 
 import httpx
 
@@ -276,6 +277,73 @@ MENPAI_MAP = {
 }
 
 NOTIFIED_FILE = Path(__file__).with_name("cyg_notified.json")
+
+
+def _notified_lock_path() -> Path:
+    """与 NOTIFIED_FILE 同目录，便于测试中替换 NOTIFIED_FILE 后锁仍成对。"""
+    p = NOTIFIED_FILE
+    return p.parent / f"{p.name}.lock"
+
+
+@contextmanager
+def _notified_lock():
+    """跨进程互斥，保护 load / reserve / save 已通知集合。"""
+    lock_path = _notified_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import msvcrt
+
+        fh = open(lock_path, "a+b")
+        try:
+            fh.seek(0)
+            if fh.read(1) == b"":
+                fh.seek(0)
+                fh.write(b"\x00")
+                fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            yield
+        finally:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            fh.close()
+    else:
+        import fcntl
+
+        fh = open(lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fh.close()
+
+
+def try_reserve_notified_serial(serial_num: str, mem: set[str]) -> bool:
+    """在锁内读盘并尝试占位。若 serial 已在任意实例持久化过则返回 False；成功占位返回 True。"""
+    sn = (serial_num or "").strip()
+    if not sn:
+        return False
+    try:
+        with _notified_lock():
+            disk = load_notified()
+            if sn in disk:
+                mem.add(sn)
+                return False
+            disk.add(sn)
+            save_notified(disk)
+            mem.add(sn)
+            return True
+    except OSError as exc:
+        log(f"[警告] notified 文件锁不可用，降级为仅内存去重: {exc}")
+        if sn in mem:
+            return False
+        mem.add(sn)
+        save_notified(mem)
+        return True
 
 
 def _random_ua() -> str:
@@ -1409,6 +1477,12 @@ def _cycle(
             print("  不满足: " + " / ".join(rejects), flush=True)
         if not matched:
             continue
+        if not try_reserve_notified_serial(item.serial_num, notified):
+            log(
+                f"  跳过推送: {item.serial_num} 已记录"
+                "（本进程或其它实例已占位/推送）"
+            )
+            continue
         notify_count += 1
         menpai = detail.menpai if detail else "?"
         cond_text = ", ".join(matched)
@@ -1430,9 +1504,6 @@ def _cycle(
             dd_body = build_dd_message(item, detail, matched)
             ok, msg = send_dingtalk(client, dingtalk_url, dd_title, dd_body)
             log(f"  → 钉钉{'成功' if ok else '失败: ' + msg}")
-
-        notified.add(item.serial_num)
-        save_notified(notified)
 
         d_lo = float(cfg.get("detail_delay_min_sec", 0.0))
         d_hi = float(cfg.get("detail_delay_max_sec", 0.0))
