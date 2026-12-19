@@ -1,0 +1,14 @@
+{
+  "name": "on-device-ml",
+  "private": true,
+  "workspaces": [
+    "packages/rn-service"
+  ],
+  "scripts": {
+    "train:teacher":  "cd packages/training && python scripts/train_teacher.py --config configs/teacher_config.yaml",
+    "train:distill":  "cd packages/training && python scripts/distill_student.py --config configs/distill_config.yaml",
+    "train:evaluate": "cd packages/training && python scripts/evaluate.py",
+    "train:export":   "cd packages/training && python scripts/export_coreml.py --config configs/export_config.yaml",
+    "train:all":      "cd packages/training && make all"
+  }
+}

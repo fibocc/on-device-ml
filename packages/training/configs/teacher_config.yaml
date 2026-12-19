@@ -1,0 +1,38 @@
+# Teacher 模型训练配置
+# 示例底座：hfl/chinese-roberta-wwm-ext
+
+model:
+  name: hfl/chinese-roberta-wwm-ext
+  num_labels: 3
+  label_names: [negative, neutral, positive]
+  # 0=负面  1=中性  2=正面
+
+data:
+  train_path: data/processed/train.csv
+  val_path:   data/processed/val.csv
+  test_path:  data/processed/test.csv
+  max_length: 128
+  class_weights: [1.0, 1.0, 1.0]
+
+training:
+  output_dir:              artifacts/teacher
+  num_train_epochs:        3
+  per_device_train_batch:  16
+  per_device_eval_batch:   32
+  learning_rate:           2.0e-5
+  weight_decay:            0.01
+  warmup_ratio:            0.1
+  label_smoothing_factor:  0.1
+  fp16:                    false
+  dataloader_num_workers:  4
+  eval_strategy:     epoch
+  save_strategy:           epoch
+  load_best_model_at_end:  true
+  metric_for_best_model:   f1_negative
+  greater_is_better:       true
+  seed:                    42
+
+logging:
+  report_to:           none
+  logging_steps:       50
+  experiment_name:     teacher

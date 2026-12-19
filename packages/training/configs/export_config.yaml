@@ -1,0 +1,28 @@
+# Core ML 导出配置
+
+input:
+  checkpoint:  artifacts/student/best_model.pt
+  vocab_path:  artifacts/student
+  max_length:  128
+
+export:
+  onnx_path:   artifacts/sentiment_student.onnx
+  onnx_opset:  17
+
+coreml:
+  output_path:        artifacts/SentimentClassifier.mlpackage
+  vocab_output_path:  artifacts/bert_vocab.json
+  # iOS 最低部署版本
+  minimum_deployment_target: iOS16
+  # ALL = 自动选择 Neural Engine > GPU > CPU
+  compute_units:      ALL
+
+quantization:
+  enabled:    true
+  dtype:      int8              # int8 量化，约缩减 3-4x 体积
+  granularity: per_channel
+  block_size:  32
+
+metadata:
+  short_description: "Text sentiment classifier (negative/neutral/positive)"
+  version: "1.0.0"
